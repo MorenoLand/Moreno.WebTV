@@ -103,6 +103,8 @@ type SoloASIC struct {
 	Cycles         uint64
 	RIOPollReadyAt uint64
 	SysTimerNext   uint64
+	AudioOut       audioDMA
+	NextEvent      uint64
 	VideoNext      uint64
 
 	I2C I2CBus
@@ -160,6 +162,7 @@ func NewSoloASIC() *SoloASIC {
 		UnmodeledWriteHits: make(map[uint32]uint64),
 	}
 	a.I2C.SDA = 1
+	a.AudioOut.endsAt = audioIdle
 	return a
 }
 
@@ -213,8 +216,26 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 		return a.GPIOIntEnable
 	case 0x0064:
 		return 0
-	case 0x0068, 0x006C, 0x0168:
+	case 0x0068:
+		return a.AUDIntStat & a.AUDIntEnable
+	case 0x006C, 0x0168:
 		return a.AUDIntStat
+	case 0x2000:
+		return a.AudioOut.current.start
+	case 0x2004:
+		return a.AudioOut.current.size
+	case 0x2008:
+		return a.AudioOut.current.config
+	case 0x200C:
+		return a.AudioOut.count(a.Cycles)
+	case 0x2010:
+		return a.AudioOut.next.start
+	case 0x2014:
+		return a.AudioOut.next.size
+	case 0x2018:
+		return a.AudioOut.next.config
+	case 0x201C:
+		return a.AudioOut.control
 	case 0x0070, 0x0170:
 		return a.AUDIntEnable
 	case 0x0074:
@@ -409,13 +430,25 @@ func (a *SoloASIC) Write(off, data uint32) {
 	case 0x0064:
 	case 0x0070:
 		a.AUDIntEnable |= data
+		a.updateAudioInterrupt()
 	case 0x0170:
 		a.AUDIntStat &^= data
 		a.AUDIntEnable &^= data
+		a.updateAudioInterrupt()
 	case 0x006C:
 		a.AUDIntStat |= data
+		a.updateAudioInterrupt()
 	case 0x0168:
 		a.AUDIntStat &^= data
+		a.updateAudioInterrupt()
+	case 0x2010:
+		a.AudioOut.next.start = data
+	case 0x2014:
+		a.AudioOut.next.size = data & 0xFFFF
+	case 0x2018:
+		a.AudioOut.next.config = data & (audioMono | audioEightBit)
+	case 0x201C:
+		a.AudioOut.writeControl(a.Cycles, data)
 	case 0x007C:
 		a.DevIntEnable |= data
 		a.updateIRInterrupt()
@@ -765,6 +798,7 @@ func (a *SoloASIC) RefreshVideoDMA() bool {
 }
 
 func (a *SoloASIC) QueueIRTransitions(transitions []uint16) {
+	a.NextEvent = 0
 	if len(transitions) == 0 {
 		return
 	}
@@ -812,6 +846,11 @@ func (a *SoloASIC) Tick(cycles uint64) {
 		}
 	}
 	a.updateIRInterrupt()
+	if a.Cycles >= a.AudioOut.endsAt {
+		a.AudioOut.finish()
+		a.AUDIntStat |= audioOutputDone
+		a.updateAudioInterrupt()
+	}
 	if a.VIDIntEnable != 0 {
 		if a.VideoNext == 0 {
 			a.VideoNext = a.Cycles + videoFramePeriodCycles
@@ -847,6 +886,7 @@ const (
 	BUS_INT_TIM_BUSTOUT  = 1 << 2 // Bus timeout / watchdog
 	BUS_INT_RIO          = 1 << 5
 	BUS_INT_DEVICE       = 1 << 4
+	BUS_INT_AUDIO        = 1 << 6
 	BUS_INT_VIDEO        = 1 << 7
 )
 
@@ -856,6 +896,9 @@ func (a *SoloASIC) PendingIP2() bool {
 		return true
 	}
 	if a.RIOIntStat&a.RIOIntEnable != 0 {
+		return true
+	}
+	if a.AUDIntStat&a.AUDIntEnable != 0 {
 		return true
 	}
 	if a.DevIntStat&a.DevIntEnable != 0 {

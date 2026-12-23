@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -40,6 +43,13 @@ var modemResultText = map[int]string{modemOK: "OK", modemConnect: "CONNECT", mod
 
 var modemCommandLimits = map[string]int{"B": 1, "E": 1, "H": 1, "L": 3, "M": 3, "N": 1, "P": 0, "Q": 1, "T": 0, "V": 1, "W": 2, "X": 4, "Y": 1, "Z": 1, "&C": 1, "&D": 3, "&F": 1, "&G": 2, "&K": 6, "&Q": 6, "&R": 1, "&S": 1}
 
+type modemLine interface {
+	send([]byte) bool
+	poll() []byte
+	closed() bool
+	close()
+}
+
 type hayesModem struct {
 	line        []byte
 	s           [256]byte
@@ -63,7 +73,7 @@ func (m *hayesModem) reset() {
 }
 
 func (b *Bus) modemLineAttached() bool {
-	return b.ModemPeer != "" || b.SyntheticPPP || b.ModemNoCarrier
+	return b.ModemPeer != "" || b.ModemPPP || b.SyntheticPPP || b.ModemNoCarrier
 }
 
 func (b *Bus) modemDetectsDialTone() bool {
@@ -232,6 +242,8 @@ func (b *Bus) modemTick() {
 		m.deadline = b.Asic.Cycles + uint64(m.s[7])*modemSecondCycles
 		if b.ModemPeer != "" {
 			m.calls, m.cancel = callModemTCP(b.ModemPeer)
+		} else if b.ModemPPP {
+			b.modemConnected(b.answerPPP())
 		} else if b.SyntheticPPP {
 			b.modemConnected(nil)
 		}
@@ -263,7 +275,7 @@ func (b *Bus) modemTick() {
 	}
 }
 
-func (b *Bus) modemConnected(link *modemTCPLink) {
+func (b *Bus) modemConnected(link modemLine) {
 	m := b.Modem
 	m.calls, b.ModemLink = nil, link
 	m.state = modemOnline
@@ -352,4 +364,23 @@ func (b *Bus) modemRespond(code int) {
 		return
 	}
 	b.modemInformation(text)
+}
+
+func (b *Bus) answerPPP() modemLine {
+	peer := newPPPPeer()
+	peer.traceIP = b.TraceModemPPP
+	network, err := newGuestNetwork(b.dialService)
+	if err != nil {
+		fmt.Printf("guest network: %v\n", err)
+		return peer
+	}
+	peer.attach(network, func() uint64 { return b.Asic.Cycles })
+	return peer
+}
+
+func (b *Bus) dialService(destination netip.AddrPort) (net.Conn, error) {
+	if b.ModemService == "" {
+		return nil, errors.New("no service configured")
+	}
+	return net.DialTimeout("tcp", serviceAddress(destination, b.ModemService), guestDialTimeout)
 }

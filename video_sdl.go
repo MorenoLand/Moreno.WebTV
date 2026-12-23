@@ -16,6 +16,9 @@ import (
 
 const (
 	sdlInitVideo           = 0x00000020
+	sdlInitAudio           = 0x00000010
+	sdlAudioS16MSB         = 0x9010
+	audioQueueLimit        = audioSampleRate * 4 / 10
 	sdlWindowShown         = 0x00000004
 	sdlRendererAccelerated = 0x00000002
 	sdlTextureStreaming    = 1
@@ -47,6 +50,11 @@ type sdl2 struct {
 	renderCopy       func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
 	renderPresent    func(unsafe.Pointer)
 	waitEventTimeout func(unsafe.Pointer, int32) int32
+	openAudioDevice  func(*byte, int32, unsafe.Pointer, unsafe.Pointer, int32) uint32
+	pauseAudioDevice func(uint32, int32)
+	queueAudio       func(uint32, unsafe.Pointer, uint32) int32
+	queuedAudioSize  func(uint32) uint32
+	closeAudioDevice func(uint32)
 }
 
 func loadSDL2() (*sdl2, error) {
@@ -69,7 +77,57 @@ func loadSDL2() (*sdl2, error) {
 	purego.RegisterLibFunc(&s.renderCopy, uintptr(lib), "SDL_RenderCopy")
 	purego.RegisterLibFunc(&s.renderPresent, uintptr(lib), "SDL_RenderPresent")
 	purego.RegisterLibFunc(&s.waitEventTimeout, uintptr(lib), "SDL_WaitEventTimeout")
+	purego.RegisterLibFunc(&s.openAudioDevice, uintptr(lib), "SDL_OpenAudioDevice")
+	purego.RegisterLibFunc(&s.pauseAudioDevice, uintptr(lib), "SDL_PauseAudioDevice")
+	purego.RegisterLibFunc(&s.queueAudio, uintptr(lib), "SDL_QueueAudio")
+	purego.RegisterLibFunc(&s.queuedAudioSize, uintptr(lib), "SDL_GetQueuedAudioSize")
+	purego.RegisterLibFunc(&s.closeAudioDevice, uintptr(lib), "SDL_CloseAudioDevice")
 	return s, nil
+}
+
+type sdlAudioSpec struct {
+	frequency          int32
+	format             uint16
+	channels, silence  uint8
+	samples, padding   uint16
+	size               uint32
+	callback, userdata uintptr
+}
+
+func (s *sdl2) startAudio(output *audioOutput) (func(), error) {
+	if s.init(sdlInitAudio) != 0 {
+		return nil, fmt.Errorf("SDL_Init: %s", s.errorString())
+	}
+	spec := sdlAudioSpec{frequency: audioSampleRate, format: sdlAudioS16MSB, channels: 2, samples: 1024}
+	device := s.openAudioDevice(nil, 0, unsafe.Pointer(&spec), nil, 0)
+	if device == 0 {
+		return nil, fmt.Errorf("SDL_OpenAudioDevice: %s", s.errorString())
+	}
+	s.pauseAudioDevice(device, 0)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case samples := <-output.samples:
+				for s.queuedAudioSize(device) > audioQueueLimit {
+					time.Sleep(2 * time.Millisecond)
+				}
+				if len(samples) != 0 {
+					s.queueAudio(device, unsafe.Pointer(unsafe.SliceData(samples)), uint32(len(samples)))
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+	output.ready.Store(true)
+	return func() {
+		output.ready.Store(false)
+		close(stop)
+		<-stopped
+		s.closeAudioDevice(device)
+	}, nil
 }
 
 func showVideoFrame(bus *Bus, done <-chan struct{}) error {
@@ -85,6 +143,11 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		return fmt.Errorf("SDL_Init: %s", s.errorString())
 	}
 	defer s.quit()
+	if stopAudio, err := s.startAudio(&bus.Audio); err != nil {
+		fmt.Fprintf(os.Stderr, "SDL audio: %v\n", err)
+	} else {
+		defer stopAudio()
+	}
 	title := []byte("Moreno.WebTV\x00")
 	window := s.createWindow(&title[0], 0x1FFF0000, 0x1FFF0000, videoWidth, videoHeight, sdlWindowShown)
 	if window == nil {

@@ -4,9 +4,9 @@ Updated: 2026-12-23. This is the consolidated published handoff; workstation-spe
 
 ## 1. Read this first
 
-The original boot ROM powers on through emulated infrared hardware, renders its authentic **Connecting to WebTV** page, configures the built-in modem and dials `18006138199`. Without a phone line it renders its own dialog, "The phone line seems to be in use or disconnected", with **Dialing Options** and **Try Again**. With an answering TCP peer it parses the connect results, sets its PAP username and password, and transmits valid LCP Configure-Requests.
+The original boot ROM powers on through emulated infrared hardware, renders its authentic **Connecting to WebTV** page, plays its startup music, configures the built-in modem and dials `18006138199`. Without a phone line it renders its own dialog, "The phone line seems to be in use or disconnected", with **Dialing Options** and **Try Again**. With `WEBTV_MODEM_PPP=1` the call is answered in the emulator: LCP, PAP and IPCP complete, and the guest opens TCP to `10.0.0.1:1615` and sends `GET wtv-1800:/preregister`.
 
-**The current remaining boundary is the PPP peer.** Nothing answers the guest's LCP yet. After LCP come PAP, IPCP, then the WTVP service. Those stages, service login, and application operation beyond the boot update check are not verified.
+**The current remaining boundary is the WTVP service.** The guest's first request is captured in full; nothing answers it yet. Service login and application operation beyond the boot update check are not verified.
 
 Do not start over at the old logo/standby diagnosis. Do not fabricate a page, force guest RAM/events, inject a packet-queue pointer, spoof a printer adapter, or send an invented successful carrier response.
 
@@ -25,7 +25,7 @@ Do not start over at the old logo/standby diagnosis. Do not fabricate a page, fo
 | Optional EEPROM input | `roms/ptnvram.iic` |
 | Preserved disk / flash input | User-supplied preserved disk/flash image, local and ignored |
 | Signing instructions | the workstation signing runbook |
-| Go toolchain | Go 1.21 or later on PATH |
+| Go toolchain | Go 1.23.1 or later on PATH |
 
 Published HEAD and local HEAD matched when checked. All listed current milestones are GPG-signed and were pushed. ROMs, decoded binaries, captures, logs, and executables are intentionally ignored; they are not included in a fresh Git clone. Do not publish them.
 
@@ -49,7 +49,7 @@ The old checkout name `webtv-emulator-work` is obsolete. The local canonical res
 
 ## 4. Run and test commands
 
-Go module requirement: Go 1.21 or later. Existing dependency: `github.com/ebitengine/purego v0.10.1`. SDL2 is resolved through `SDL2_DLL`, the existing project `.tools` package, then the system library path.
+Go module requirement: Go 1.23.1 or later. Dependencies: `github.com/ebitengine/purego v0.10.1` and `gvisor.dev/gvisor`. SDL2 is resolved through `SDL2_DLL`, the existing project `.tools` package, then the system library path.
 
 Interactive run, with automatic hardware Power input and experimental shortcuts disabled:
 
@@ -98,15 +98,16 @@ Verified:
 5. SDL submitted that page and produced a fresh, visually inspected capture after renderer presentation.
 6. The original registration script completes both modem configuration commands, dials, and handles both NO DIALTONE and a connected call.
 7. The no-line dialog was visually inspected in a framebuffer capture; the user confirmed the Connecting page and progress bar in the live window.
-8. After an answered call the guest sends LCP Configure-Requests with valid FCS, retried every 501M cycles.
-9. CPU, bus, IR, UART, video, and renderer regression tests pass.
+8. The guest negotiates LCP, authenticates with PAP, takes `10.0.2.15` over IPCP, connects over TCP and sends a complete `wtv-1800:/preregister` request, recorded by a local listener.
+9. Guest audio was captured to WAV: 44.1 kHz stereo with a 41 Hz bass note, its harmonics and a 494 Hz melody note. SDL playback was run on the dummy driver, where 2.0 s of samples were accepted in 1.87 s; it has not been confirmed by ear.
+10. CPU, bus, IR, UART, audio, PPP, guest network, video, and renderer regression tests pass.
 
 Not verified / incomplete:
 
 - Busy and no-answer call results, online escape (`+++`), and modem commands the boot script does not use.
-- Audio output: only the audio interrupt registers exist, so no page music or sounds play.
-- Real-time speed: about 6.6M guest instructions per second were measured with two instances running, against a 167M-cycle guest second.
-- PPP/WTVP peer, actual service connectivity/login, and complete application boot after the update check.
+- Audio input, soft-modem audio DMA, and gap-free live playback; the guest runs slower than real time while busy.
+- Real-time speed: about 18M guest instructions per second were measured with a second instance running, against a 167M-cycle guest second.
+- WTVP responses, service login, and complete application boot after the update check.
 - Full keyboard/remote controls beyond the implemented Power input.
 - Cycle-accurate UART transmission and a real transmit FIFO.
 - Full video DMA clocks, CCNT advancement, queued-transfer rollover, POT-driven VSYNC completion, and graphics acceleration.
@@ -135,7 +136,11 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `modem_uart_test.go` | MCR readback, DTR wink, CTS restoration, THRE priority/ack/mask and divisor tests |
 | `modem_hayes.go`, `modem_no_carrier_test.go` | AT command parser, dial/answer/hangup state, result codes, DCD, and call-lifecycle tests |
 | `modem_tcp.go`, `modem_tcp_test.go` | TCP line dialed when the guest places a call, not PPP |
-| `ppp.go`, `ppp_test.go` | Framing/probe helpers, not a complete peer |
+| `ppp.go`, `ppp_test.go` | HDLC framing, FCS and decoding |
+| `ppp_peer.go`, `ppp_peer_test.go` | Answering LCP, PAP and IPCP peer |
+| `guest_network.go`, `guest_network_test.go` | Userspace TCP/IP behind the PPP peer, clocked by guest cycles, and service address mapping |
+| `audio.go`, `audio_test.go` | SOLO audio output DMA, sample conversion, WAV capture |
+| `modem_flag_test.go` | Flag-byte interrupt exit and receive interrupt re-assertion |
 | `ir_remote_test.go`, `ir_test.go` | Waveform, FIFO, interrupt, host-input race, and WAIT regression tests |
 | `video_dma_test.go`, `video_sdl_test.go`, `bus_test.go`, `asic_test.go` | DMA, display selection/capture, adapter absence, and bus/interrupt regression coverage |
 | `docs/BOOT_RENDERING_PROGRESS.md` | Evidence chronology; older parts are historical |
@@ -279,6 +284,24 @@ Remaining modem issues:
 
 Observed guest LCP: `01 id 00 0E, 02 06 00000000, 07 02, 08 02` (ACCM 0, protocol-field and address/control-field compression). PAP username is `wtv_` plus the serial number.
 
+PPP peer and guest network (`WEBTV_MODEM_PPP=1`):
+- The peer requests ACCM 0 and PAP, and assigns `10.0.2.15` with peer `10.0.2.2`.
+- The guest Naks an IPCP request without Van Jacobson compression ten times, then accepts it. The peer rejects compression in the guest's own request.
+- `WEBTV_SERVICE=host:port` receives connections to the ROM's built-in `10.0.0.1` and `10.0.0.2`. `10.0.2.2` maps to host loopback; other destinations are dialed directly. Without `WEBTV_SERVICE` every connection is reset.
+- The network stack's clock advances with guest cycles, so TCP timers match the emulated line.
+
+Flag-byte interrupt exit (inferred, not documented hardware behavior):
+- After reading `0x7E` the ROM handler at `0x80221784` reloads its base as `0xA4000000` at `0x802217E8`, not `0xBE000000`. It then reads BUS_ERREN as line status and BUS_INTSTAT as interrupt identification. The same instruction occurs in 18 of 19 copies of this handler in the supplied disk image.
+- The SOLO specification reserves INTSTAT bits 1:0 as zero, so documented values leave the handler looping with interrupts off. How physical hardware leaves the loop is unknown.
+- `modemFlagStatusRead` returns `1` (no interrupt pending) for one INTSTAT read, only after a UART read of `0x7E` followed by an ERREN read.
+
+Audio output DMA (`audio.go`), from SOLO specification section 5.2.6:
+- The guest programs `0x2010` start, `0x2014` size, `0x2018` format, `0x201C` control. Enabling loads the next buffer and clears NV; exhaustion raises AUDINTSTAT bit 2 and chains to the queued buffer, or clears the enable bit.
+- Format bit 0 is mono and bit 1 is 8-bit. The guest uses 2,048-byte 16-bit stereo buffers.
+- `WEBTV_AUDIO_WAV=path` records the output without a window.
+
+Device event horizon: `scheduleNextEvent` lets the CPU advance the clock without polling devices until the next timed event, at most 4,096 cycles. Any device-space access or Cause write forces a poll on the next instruction. Modem command cycles and recorded audio were identical before and after.
+
 Page assets: the city street is `/Images/CityRoad.gif` with `/Animations/CityRoad.cel` in the ROM's `Connecting.html`, which also loops `DialingWebTV.mid`. It is a different page from the update-check page shown first.
 
 UART reference: [TI PC16550D manufacturer datasheet, hosted by distributor](https://www.mouser.com/datasheet/2/405/pc16550d-443503.pdf), sections 8.6.3..8.6.7.
@@ -331,11 +354,11 @@ Tools/reference files:
 
 ## 14. Recommended next work, in order
 
-1. Implement the answering PPP peer from the observed bytes: LCP first, then PAP, then IPCP, each verified against original guest behavior.
-2. Recheck incoming parser/queue creation (`0x80001A3C`) during a connected call; do not patch the old null queue.
-3. Add audio output from evidenced SOLO audio DMA behavior.
+1. Answer `wtv-1800:/preregister` from original guest traffic and establish which response headers the ROM requires.
+2. Follow the resulting script and headwaiter connections to `Connecting.html` and its `CityRoad` animation.
+3. Map remote and keyboard input beyond Power so dialogs can be operated.
 4. Continue reducing per-instruction cost, comparing modem command cycle counts before and after.
-5. Establish the WTVP boundary only from original guest traffic after IPCP.
+5. Model CTS flow control and busy/no-answer results.
 6. Independently close hardware gaps, including DMA transaction timing/rollover/VSYNC, as evidenced.
 7. For each authorized milestone: edit narrowly, run regression tests, exercise `go run`, inspect runtime artifacts, sign a factual commit, and publish only when authorized.
 

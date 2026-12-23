@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 )
@@ -207,7 +208,17 @@ func (c *CPU) Step() error {
 	} else {
 		c.COP0[Random] = uint32(NumTLB - 1)
 	}
-	c.Bus.Tick(1)
+	if c.Bus.Asic.Cycles+1 < c.Bus.Asic.NextEvent {
+		c.Bus.Asic.Cycles++
+	} else {
+		c.Bus.Tick(1)
+		if c.Bus.Asic.PendingIP2() {
+			c.COP0[Cause] |= 0x0400 // set IP2
+		} else {
+			c.COP0[Cause] &^= 0x0400 // clear IP2
+		}
+		c.Bus.scheduleNextEvent()
+	}
 
 	// COP0 Count increments every other cycle (each Step = 1 cycle)
 	if c.Steps&1 == 0 {
@@ -215,12 +226,6 @@ func (c *CPU) Step() error {
 		if c.COP0[Compare] != 0 && c.COP0[Count] >= c.COP0[Compare] {
 			c.COP0[Cause] |= 0x8000 // set IP7 (timer interrupt pending)
 		}
-	}
-
-	if c.Bus.Asic.PendingIP2() {
-		c.COP0[Cause] |= 0x0400 // set IP2
-	} else {
-		c.COP0[Cause] &^= 0x0400 // clear IP2
 	}
 
 	pc := c.PC
@@ -232,14 +237,18 @@ func (c *CPU) Step() error {
 	}
 	c.tlbMiss = false
 
-	if c.checkInterrupts() {
+	if c.COP0[Cause]&c.COP0[Status]&0xFF00 != 0 && c.checkInterrupts() {
 		return nil
 	}
 
-	inst := c.Bus.Read32(pc)
-
-	if c.tlbMiss {
-		return nil
+	var inst uint32
+	if offset := pc & 0x1FFFFFFF; pc >= 0x80000000 && pc < 0xC0000000 && offset <= RAM_SIZE-4 && !c.Bus.TraceMemory && !c.Bus.Tracking {
+		inst = binary.BigEndian.Uint32(c.Bus.RAM[offset:])
+	} else {
+		inst = c.Bus.Read32(pc)
+		if c.tlbMiss {
+			return nil
+		}
 	}
 	if c.Bus.TraceCPU {
 		c.traceStep(pc, inst)
@@ -828,6 +837,9 @@ func (c *CPU) execCOP0(rs, rt, rd, inst uint32) {
 				c.Steps, c.excPC, rd, c.COP0[rd], uint32(c.Regs[rt]), c.COP0[Count], c.COP0[Compare], c.COP0[Cause], c.COP0[Status], uint32(c.Regs[4]), uint32(c.Regs[31]))
 		}
 		c.COP0[rd] = uint32(c.Regs[rt])
+		if rd == Cause {
+			c.Bus.Asic.NextEvent = 0
+		}
 		if rd == Status {
 			c.checkInterrupts()
 		}
@@ -924,6 +936,12 @@ func (c *CPU) waitForInterrupt() {
 				if cycles == 0 || delta < cycles {
 					cycles = delta
 				}
+			}
+		}
+		if a.AudioOut.endsAt != audioIdle && a.Cycles < a.AudioOut.endsAt {
+			delta := a.AudioOut.endsAt - a.Cycles
+			if cycles == 0 || delta < cycles {
+				cycles = delta
 			}
 		}
 		if a.VIDIntEnable != 0 && a.VideoNext != 0 && a.Cycles < a.VideoNext {
