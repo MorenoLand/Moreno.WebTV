@@ -9,13 +9,12 @@ import (
 )
 
 const (
-	RAM_SIZE                  = 8 * 1024 * 1024
-	RAM_APERTURE              = 64 * 1024 * 1024
-	ROM_MAX                   = 16 * 1024 * 1024
-	ROM_BASE                  = 0x1F000000
-	GLOBAL_MASK               = 0x1FFFFFFF
-	modemSRAMSize             = 0x40000
-	modemNoCarrierDelayCycles = 10000
+	RAM_SIZE      = 8 * 1024 * 1024
+	RAM_APERTURE  = 64 * 1024 * 1024
+	ROM_MAX       = 16 * 1024 * 1024
+	ROM_BASE      = 0x1F000000
+	GLOBAL_MASK   = 0x1FFFFFFF
+	modemSRAMSize = 0x40000
 )
 
 type Bus struct {
@@ -70,10 +69,10 @@ type Bus struct {
 	ModemDLM                 uint8
 	ModemBackdoor            bool
 	ModemReadyAt             uint64
-	ModemNoCarrierAt         uint64
-	ModemNoCarrierQueued     bool
 	ModemNoCarrier           bool
 	ModemLink                *modemTCPLink
+	ModemPeer                string
+	Modem                    *hayesModem
 	SkipNullCleanup          bool
 	TraceNullFlow            bool
 	TraceNullCount           uint32
@@ -115,7 +114,7 @@ func NewBus() *Bus {
 	modemDeviceStatus, forceModemDeviceStatus := modemDeviceStatusFromEnv()
 	modemDeviceField18C, modemDeviceField190, persistModemDeviceFields := modemDeviceFieldsFromEnv()
 	modemQueueProbePtr, modemQueueProbeMask, probeModemQueue := modemQueueProbeFromEnv()
-	b := &Bus{SkipNullCleanup: os.Getenv("WEBTV_SKIP_NULL_CLEANUP") == "1", TraceNullFlow: os.Getenv("WEBTV_TRACE_NULL_FLOW") == "1", TraceDeviceField: os.Getenv("WEBTV_TRACE_DEVICE_FIELD") == "1", TracePage: os.Getenv("WEBTV_TRACE_PAGE") == "1", TraceWebTVPort: os.Getenv("WEBTV_TRACE_WTV_PORT") == "1", TraceRIOControl: os.Getenv("WEBTV_TRACE_RIO_CONTROL") == "1", TraceVideoASIC: os.Getenv("WEBTV_TRACE_VIDEO") == "1", TraceVideoFrame: os.Getenv("WEBTV_TRACE_VIDEO_FRAME") == "1", TraceModemTX: os.Getenv("WEBTV_TRACE_MODEM_TX") == "1", TraceModemPPP: os.Getenv("WEBTV_TRACE_MODEM_PPP") == "1", TraceDeviceObject: os.Getenv("WEBTV_TRACE_DEVICE_OBJECT") == "1", TraceDevicePage: os.Getenv("WEBTV_TRACE_DEVICE_PAGE") == "1", TracePacketQueue: os.Getenv("WEBTV_TRACE_PACKET_QUEUE") == "1", SyntheticPPP: os.Getenv("WEBTV_SYNTHETIC_PPP") == "1", CompatShims: os.Getenv("WEBTV_COMPAT_SHIMS") == "1", ForceModemDeviceStatus: forceModemDeviceStatus, PersistModemDeviceStatus: os.Getenv("WEBTV_PERSIST_MODEM_STATUS") == "1", ModemDeviceStatus: modemDeviceStatus, PersistModemDeviceFields: persistModemDeviceFields, ModemDeviceField18C: modemDeviceField18C, ModemDeviceField190: modemDeviceField190, ProbeModemQueue: probeModemQueue, ModemQueueProbePtr: modemQueueProbePtr, ModemQueueProbeMask: modemQueueProbeMask, ModemNoCarrier: os.Getenv("WEBTV_MODEM_NO_CARRIER") == "1", ModemFirmware: make(map[uint32]byte)}
+	b := &Bus{SkipNullCleanup: os.Getenv("WEBTV_SKIP_NULL_CLEANUP") == "1", TraceNullFlow: os.Getenv("WEBTV_TRACE_NULL_FLOW") == "1", TraceDeviceField: os.Getenv("WEBTV_TRACE_DEVICE_FIELD") == "1", TracePage: os.Getenv("WEBTV_TRACE_PAGE") == "1", TraceWebTVPort: os.Getenv("WEBTV_TRACE_WTV_PORT") == "1", TraceRIOControl: os.Getenv("WEBTV_TRACE_RIO_CONTROL") == "1", TraceVideoASIC: os.Getenv("WEBTV_TRACE_VIDEO") == "1", TraceVideoFrame: os.Getenv("WEBTV_TRACE_VIDEO_FRAME") == "1", TraceModemTX: os.Getenv("WEBTV_TRACE_MODEM_TX") == "1", TraceModemPPP: os.Getenv("WEBTV_TRACE_MODEM_PPP") == "1", TraceDeviceObject: os.Getenv("WEBTV_TRACE_DEVICE_OBJECT") == "1", TraceDevicePage: os.Getenv("WEBTV_TRACE_DEVICE_PAGE") == "1", TracePacketQueue: os.Getenv("WEBTV_TRACE_PACKET_QUEUE") == "1", SyntheticPPP: os.Getenv("WEBTV_SYNTHETIC_PPP") == "1", CompatShims: os.Getenv("WEBTV_COMPAT_SHIMS") == "1", ForceModemDeviceStatus: forceModemDeviceStatus, PersistModemDeviceStatus: os.Getenv("WEBTV_PERSIST_MODEM_STATUS") == "1", ModemDeviceStatus: modemDeviceStatus, PersistModemDeviceFields: persistModemDeviceFields, ModemDeviceField18C: modemDeviceField18C, ModemDeviceField190: modemDeviceField190, ProbeModemQueue: probeModemQueue, ModemQueueProbePtr: modemQueueProbePtr, ModemQueueProbeMask: modemQueueProbeMask, ModemNoCarrier: os.Getenv("WEBTV_MODEM_NO_CARRIER") == "1", ModemPeer: os.Getenv("WEBTV_MODEM_TCP"), Modem: newHayesModem(), ModemFirmware: make(map[uint32]byte)}
 	b.Asic = NewSoloASIC()
 	b.IRInput = make(chan byte, 16)
 	b.Asic.VideoMemoryRead = func(addr uint32, dst []byte) bool {
@@ -824,9 +823,7 @@ func (b *Bus) modemWrite(off, val, width uint32) {
 				b.ModemTXTraceCount++
 				fmt.Printf("modem post-carrier tx #%d step=%d PC=0x%08X execPC=0x%08X val=0x%02X\n", b.ModemTXTraceCount, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, ch)
 			}
-			if b.ModemLink != nil {
-				b.ModemLink.send([]byte{ch})
-			}
+			b.modemCommandWrite(ch)
 			if ch == 0x7E {
 				if b.ModemPPPBytes != 0 && b.CPU != nil {
 					fmt.Printf("modem PPP frame step=%d bytes=%d\n", b.CPU.Steps, b.ModemPPPBytes)
@@ -900,21 +897,19 @@ func (b *Bus) modemWrite(off, val, width uint32) {
 	case 0x0C:
 		b.ModemLCR = uint8(val)
 	case 0x10:
+		if b.ModemMCR&1 != 0 && val&1 == 0 && b.Modem.options["&D"] >= 2 {
+			b.modemHangup()
+		}
 		b.ModemMCR = uint8(val)
 		old := b.ModemMSR & 0xF0
 		current := old
 		if b.ModemStage >= 4 && b.ModemMCR&3 == 3 {
-			if b.ModemNoCarrier {
-				if !b.ModemNoCarrierQueued && b.ModemNoCarrierAt == 0 {
-					b.ModemNoCarrierAt = b.Asic.Cycles + modemNoCarrierDelayCycles
-				}
-			} else if current == 0 && b.ModemReadyAt == 0 {
+			if current&0x30 == 0 && b.ModemReadyAt == 0 {
 				b.ModemReadyAt = b.Asic.Cycles + 10000
 			}
 		} else {
-			current = 0
+			current &= 0x80
 			b.ModemReadyAt = 0
-			b.ModemNoCarrierAt = 0
 		}
 		delta := b.ModemMSR & 0x0F
 		b.ModemMSR = current | delta
@@ -940,40 +935,20 @@ func (b *Bus) Tick(cycles uint64) {
 		default:
 		}
 	}
-	b.pollModemLink()
+	b.modemTick()
 	b.releaseModemRX()
 	if b.ModemReadyAt != 0 && b.Asic.Cycles >= b.ModemReadyAt {
 		b.ModemReadyAt = 0
 		old := b.ModemMSR & 0xF0
-		b.ModemMSR = 0xB0 | b.ModemMSR&0x0F
+		b.ModemMSR |= 0x30
 		if old&0x10 == 0 {
 			b.ModemMSR |= 0x01
 		}
 		if old&0x20 == 0 {
 			b.ModemMSR |= 0x02
 		}
-		if old&0x80 == 0 {
-			b.ModemMSR |= 0x08
-		}
-	}
-	if b.ModemNoCarrierAt != 0 && b.Asic.Cycles >= b.ModemNoCarrierAt {
-		b.ModemNoCarrierAt = 0
-		b.ModemNoCarrierQueued = true
-		b.queueModemWireRX([]byte("\r\nNO CARRIER\r\n"))
-		if b.CPU != nil {
-			fmt.Printf("modem no-carrier queued step=%d\n", b.CPU.Steps)
-		}
 	}
 	b.updateModemIRQ()
-}
-
-func (b *Bus) pollModemLink() {
-	if b.ModemLink == nil || b.ModemStage < 4 {
-		return
-	}
-	if data := b.ModemLink.poll(); len(data) != 0 {
-		b.queueModemWireRX(data)
-	}
 }
 
 func (b *Bus) queueModemRX(data []byte) {
@@ -994,6 +969,10 @@ func (b *Bus) queueModemWireRX(data []byte) {
 			fmt.Printf("modem PPP RX frame #%d step=%d protocol=0x%04X infoBytes=%d\n", b.ModemPPPFrames, b.CPU.Steps, packet.Protocol, len(packet.Information))
 		}
 	}
+	b.queueModemSerialRX(data)
+}
+
+func (b *Bus) queueModemSerialRX(data []byte) {
 	b.ModemWireRX = append(b.ModemWireRX, data...)
 	if b.ModemNextRXAt == 0 || b.ModemNextRXAt <= b.Asic.Cycles {
 		b.ModemNextRXAt = b.Asic.Cycles + modemCharCycles
