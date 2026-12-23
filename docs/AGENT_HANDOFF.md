@@ -1,12 +1,12 @@
 # WebTV Emulator: Complete Agent Handoff
 
-Updated: 2026-10-07. This is the consolidated published handoff; workstation-specific paths are omitted. A replacement agent should be able to continue using this file alone, without the preceding chat. Older research documents and repository trace notes contain superseded conclusions; the corrections here take precedence.
+Updated: 2026-12-23. This is the consolidated published handoff; workstation-specific paths are omitted. A replacement agent should be able to continue using this file alone, without the preceding chat. Older research documents and repository trace notes contain superseded conclusions; the corrections here take precedence.
 
 ## 1. Read this first
 
-The original boot ROM now powers on through emulated infrared hardware and renders its authentic **Connecting to WebTV** page, update-check text, **Preparing to call**, and progress bar. The SDL frontend submitted that page; its fresh capture was visually inspected. The latest UART correction also let the original guest transmit its entire first Hayes configuration command.
+The original boot ROM powers on through emulated infrared hardware, renders its authentic **Connecting to WebTV** page, configures the built-in modem and dials `18006138199`. Without a phone line it renders its own dialog, "The phone line seems to be in use or disconnected", with **Dialing Options** and **Try Again**. With an answering TCP peer it parses the connect results, sets its PAP username and password, and transmits valid LCP Configure-Requests.
 
-**The current remaining boundary is modem command/response handling.** The guest expects an `OK` response to the first configuration, then a numeric `0` response to its next configuration before dialing. The local stage-4 modem model does not interpret normal Hayes commands or implement a real call lifecycle. Dialing, PPP, service login, and application operation beyond the boot update check are not verified.
+**The current remaining boundary is the PPP peer.** Nothing answers the guest's LCP yet. After LCP come PAP, IPCP, then the WTVP service. Those stages, service login, and application operation beyond the boot update check are not verified.
 
 Do not start over at the old logo/standby diagnosis. Do not fabricate a page, force guest RAM/events, inject a packet-queue pointer, spoof a printer adapter, or send an invented successful carrier response.
 
@@ -19,8 +19,8 @@ Do not start over at the old logo/standby diagnosis. Do not fabricate a page, fo
 | Branch | `main` |
 | Canonical GitHub repository | `https://github.com/MorenoLand/Moreno.WebTV.git` |
 | Existing origin | `https://github.com/Denveous/Moreno.WebTV.git`; GitHub redirects it |
-| Published HEAD, checked for this handoff | `18e6aeb1246f15d9ac0e94c8b391fc851ada7b0d` |
-| Latest source-changing milestone | `58d7efb` |
+| Published `main` HEAD, checked for this handoff | `de91438` |
+| Latest source-changing milestone | `2c8773d` on `feature/modem-hayes` |
 | Boot ROM | `roms/bootrom.brom`, 2,097,152 bytes |
 | Optional EEPROM input | `roms/ptnvram.iic` |
 | Preserved disk / flash input | User-supplied preserved disk/flash image, local and ignored |
@@ -73,6 +73,8 @@ go run . "firmware.img"
 
 Run these commands from the repository root and replace firmware.img with the actual preserved image path. F1 queues remote Power On. Automatic Power is one actual IR waveform, not a RAM patch. Its scheduling value uses the **main loop iteration count**, not `cpu.Steps` or ASIC cycles.
 
+`WEBTV_TRACE_BOOT=1` restores the per-instruction boot diagnostics; they are off by default because they consumed over half of CPU time. `WEBTV_MODEM_TCP` names the peer that answers calls; unset means an unplugged line.
+
 Without an explicit `WEBTV_STEPS`, interactive execution is unbounded. Headless execution is bounded by default. An explicitly bounded viewer run can leave the window visible after the CPU finishes; later keyboard input cannot progress a finished CPU loop.
 
 Tests, from the same directory with the cache/temp settings above:
@@ -94,12 +96,16 @@ Verified:
 3. Guest code sets startup flag `0x8000224E=1`; no forced gate write is required.
 4. Guest selects the YUY2 framebuffer and paints the original Connecting page.
 5. SDL submitted that page and produced a fresh, visually inspected capture after renderer presentation.
-6. The original registration script performs a DTR wink and transmits its first complete Hayes command through its interrupt-driven software queue.
-7. CPU, bus, IR, UART, video, and renderer regression tests pass.
+6. The original registration script completes both modem configuration commands, dials, and handles both NO DIALTONE and a connected call.
+7. The no-line dialog was visually inspected in a framebuffer capture; the user confirmed the Connecting page and progress bar in the live window.
+8. After an answered call the guest sends LCP Configure-Requests with valid FCS, retried every 501M cycles.
+9. CPU, bus, IR, UART, video, and renderer regression tests pass.
 
 Not verified / incomplete:
 
-- Normal modem command interpreter, call setup/results, busy/no-dial-tone/no-carrier lifecycle, and correct carrier timing.
+- Busy and no-answer call results, online escape (`+++`), and modem commands the boot script does not use.
+- Audio output: only the audio interrupt registers exist, so no page music or sounds play.
+- Real-time speed: about 6.6M guest instructions per second were measured with two instances running, against a 167M-cycle guest second.
 - PPP/WTVP peer, actual service connectivity/login, and complete application boot after the update check.
 - Full keyboard/remote controls beyond the implemented Power input.
 - Cycle-accurate UART transmission and a real transmit FIFO.
@@ -127,7 +133,8 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `romfs_file.go` | ROM resource extraction/access used by preview and analysis |
 | `modem_test.go` | Validated S-record firmware upload and SRAM/backdoor tests |
 | `modem_uart_test.go` | MCR readback, DTR wink, CTS restoration, THRE priority/ack/mask and divisor tests |
-| `modem_tcp.go`, `modem_tcp_test.go` | Optional serial TCP bridge, not PPP |
+| `modem_hayes.go`, `modem_no_carrier_test.go` | AT command parser, dial/answer/hangup state, result codes, DCD, and call-lifecycle tests |
+| `modem_tcp.go`, `modem_tcp_test.go` | TCP line dialed when the guest places a call, not PPP |
 | `ppp.go`, `ppp_test.go` | Framing/probe helpers, not a complete peer |
 | `ir_remote_test.go`, `ir_test.go` | Waveform, FIFO, interrupt, host-input race, and WAIT regression tests |
 | `video_dma_test.go`, `video_sdl_test.go`, `bus_test.go`, `asic_test.go` | DMA, display selection/capture, adapter absence, and bus/interrupt regression coverage |
@@ -141,7 +148,7 @@ The preserved app header reports load `0x804E0000` and ROMFS `0x80800000`. The b
 
 ## 7. Signed, published milestone history
 
-All of the following current milestones are reachable from the checked published HEAD:
+Milestones through `18e6aeb` are on `main`; `a67db46` and later are on `feature/modem-hayes`:
 
 | Commit | Actual change |
 |---|---|
@@ -160,6 +167,8 @@ All of the following current milestones are reachable from the checked published
 | `58d7efb` | MCR readback, idle THRE/TEMT, transmit-empty interrupt support |
 | `706dfb6` | Recorded complete queued Hayes transmission and remaining response boundary |
 | `18e6aeb` | Updated the published guide's current UART milestone |
+| `a67db46` | Modem AT commands, call lifecycle, and call-derived DCD |
+| `2c8773d` | Per-instruction boot diagnostics made opt-in |
 
 Older signed passes include `c20b3ca` (initial video handoff), `9e48fd6` / `eff9c88` (no-carrier diagnostics), and earlier CPU/device fixes. Those are history, not proof that their original diagnoses were correct. The consolidation changes documentation only, not emulator code or firmware.
 
@@ -253,13 +262,24 @@ Registration script ordering:
 
 Relevant raw boot-ROM offsets: first literal `D0E80`; Preparing to call `D0FA9`; enablemodem `D1583`; wink `D1595`; first ConfigureModem `D15D5`; second `D1679`; dial status `D171C`; dial-string sends `D183B..D1871`; later ATD `D1A62`. Native `read32` is `0x8020C2C0`, `write32` is `0x8020C2C8`; `0x8020C5E8` is inside enqueue, not a TX function entry.
 
+Modem command and call model (`modem_hayes.go`), active from stage 4:
+- Defaults are E1 V1 Q0 X4 &D2. The first command is echoed and answered `OK`; `ATV0M0S6=10X4S10=14S11=110` is answered `0`.
+- `ATDT...;` returns to command state off-hook with `0`; the following `ATD` starts the handshake, limited by S7.
+- X2/X4 with no line reports `6` after S6 seconds. X0/X1/X3 blind-dial and end in `3` after S7.
+- An answered call reports `79`, `69`, `19`. S95=36 sets bits 2 (CARRIER) and 5 (COMPRESSION), not bit 3 (PROTOCOL). The 33600 carrier rate is a model constant.
+- DTR drop under &D2, ATH and peer close all return on-hook; peer close reports `3`. DCD follows the call only.
+- Unknown commands and out-of-range values return `4`.
+- Guest integer literals are nibble-coded from `0x30`: `C>100` is 0xE100, `C1068` is 0x1068 ticks.
+- `setbaud` (`0x8024C4FC`) calls `0x80238DF4`; the UART divisor stays 1 from `0x8020C2D0`, so the DTE rate is 115200, matching the 14,500-cycle character time.
+- A modem second is `60 * sysTimerPeriodCycles`. The guest's 501M-cycle LCP retry matches PPP's three-second restart timer on that base.
+
 Remaining modem issues:
-- Stage-4 normal Hayes lines are accumulated/cleared without local interpretation or `OK/ERROR` production.
-- The TCP bridge forwards serial bytes, not PPP or a complete modem command backend.
-- MCR readiness still schedules CTS/DSR/DCD together; carrier before dialing is an unresolved modeling problem.
-- Diagnostic no-carrier still follows MCR readiness rather than a proven dial attempt.
-- TX is instantaneous, send failure/link loss handling and real occupancy/timing/FIFO behavior are incomplete.
-- Do not send canned successful carrier text merely to advance the screen.
+- TX is instantaneous; a connected peer that stops reading blocks the CPU loop once 64 bytes queue, because CTS flow control is not modeled.
+- Connection failure of any kind reports NO CARRIER.
+
+Observed guest LCP: `01 id 00 0E, 02 06 00000000, 07 02, 08 02` (ACCM 0, protocol-field and address/control-field compression). PAP username is `wtv_` plus the serial number.
+
+Page assets: the city street is `/Images/CityRoad.gif` with `/Animations/CityRoad.cel` in the ROM's `Connecting.html`, which also loops `DialingWebTV.mid`. It is a different page from the update-check page shown first.
 
 UART reference: [TI PC16550D manufacturer datasheet, hosted by distributor](https://www.mouser.com/datasheet/2/405/pc16550d-443503.pdf), sections 8.6.3..8.6.7.
 
@@ -269,15 +289,13 @@ All paths below are relative to the checkout; files were checked to exist during
 
 | Artifact | What it establishes |
 |---|---|
-| `captures/live_video_frame_yuy2.png` | Fresh, visually inspected renderer-submission Connecting page |
-| `.tmp/viewer-fix-20261007.log` | 180M run, physical Power, capture log with CSTART B740 |
-| `.tmp/calibration-check-20261007.log` | Execution beyond the calibration diagnostic at 6M |
-| `.tmp/uart-ready-long-20261007.log` | 400M run, full Hayes TX; final reads 599, writes 257, TX bytes 44, MCR 0B, MSR B0 |
-| `.tmp/uart-ready-pass-20261007.log` | 220M cutoff during first DTR-low wait, not a frozen clock |
-| `.tmp/ir-power-ip2-20261007.log` | Earlier 75M Power/framebuffer selection; final pixels still black |
-| `.tmp/guest-cstart-20261007.png` | Earlier live RAM image of authentic page, not OS screen capture |
-| `.tmp/dumps/bootrom-browser.bin` | Decoded browser executable image |
-| `.tmp/dumps/bootrom-browser-data.bin` | Decoded initialized data |
+| `captures/debug_vid_nstart_0000B740_yuy2_560x420.png` | Guest framebuffer with the original no-line dialog |
+| `.tmp/noline2.log` | 2.6B-iteration no-line run: both configurations, dial, `6 NO DIALTONE` |
+| `.tmp/answered2.log`, `.tmp/peer-rx2.log` | Answered call: connect results, PAP values, raw guest LCP bytes |
+| `.tmp/browser.bin` | Decoded browser image, SHA-256 verified |
+| `.tmp/run.ps1`, `.tmp/peer.py`, `.tmp/tools/mdis.py` | Headless runner, recording peer, MIPS disassembler helper |
+
+The October `.tmp` logs and SOLO1 documents no longer exist; `.tmp` had been removed.
 
 Do not assume a fresh clone includes these ignored files. Do not confuse a stale September capture with the fresh current evidence. Runtime process IDs are transient; identify the current instance by its exact command/input before any diagnostic. Never terminate unrelated processes.
 
@@ -313,12 +331,12 @@ Tools/reference files:
 
 ## 14. Recommended next work, in order
 
-1. Reproduce current Connecting page and the complete first configuration TX on the current checkout with shortcuts disabled.
-2. Implement or connect an evidenced normal modem command/call backend. Preserve the actual configuration order and the expected `OK`, then `0` responses. Establish supported syntax/status from original modem/firmware references; do not special-case this one executable/string.
-3. Derive DCD and failure results from real call state instead of DTR/RTS readiness; verify no-phone-line behavior after a real dial attempt.
-4. Recheck incoming parser/queue creation only after normal post-Power configuration completes. Do not patch the old null queue.
-5. Advance into PPP/WTVP only when original guest behavior and actual wire bytes establish the boundary.
-6. Independently close hardware gaps, including DMA transaction timing/rollover/VSYNC, as evidenced; do not degrade correctness merely to pass a test or link/build.
+1. Implement the answering PPP peer from the observed bytes: LCP first, then PAP, then IPCP, each verified against original guest behavior.
+2. Recheck incoming parser/queue creation (`0x80001A3C`) during a connected call; do not patch the old null queue.
+3. Add audio output from evidenced SOLO audio DMA behavior.
+4. Continue reducing per-instruction cost, comparing modem command cycle counts before and after.
+5. Establish the WTVP boundary only from original guest traffic after IPCP.
+6. Independently close hardware gaps, including DMA transaction timing/rollover/VSYNC, as evidenced.
 7. For each authorized milestone: edit narrowly, run regression tests, exercise `go run`, inspect runtime artifacts, sign a factual commit, and publish only when authorized.
 
 Keep this document current by replacing obsolete state, not appending contradictory current-blocker sections. No private conversation context or another handoff is required to understand the present boundary.
