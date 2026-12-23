@@ -13,6 +13,7 @@ const (
 	RAM_APERTURE  = 64 * 1024 * 1024
 	ROM_MAX       = 16 * 1024 * 1024
 	ROM_BASE      = 0x1F000000
+	romBankSize   = 8 * 1024 * 1024
 	GLOBAL_MASK   = 0x1FFFFFFF
 	modemSRAMSize = 0x40000
 )
@@ -198,6 +199,20 @@ func (b *Bus) LoadBootROM(bank0, bank1 []byte) {
 		}
 	}
 	b.ROMSz = uint32(size) * 2
+	b.aliasBootROM()
+}
+
+func (b *Bus) aliasBootROM() {
+	size := int(b.ROMSz)
+	if size == 0 || size > romBankSize || size&(size-1) != 0 {
+		return
+	}
+	image := b.ROM[0xC00000 : 0xC00000+min(size, ROM_MAX-0xC00000)]
+	for offset := romBankSize; offset < ROM_MAX; offset += size {
+		if offset != 0xC00000 {
+			copy(b.ROM[offset:], image)
+		}
+	}
 }
 
 func (b *Bus) phys(addr uint32) uint32 {
@@ -521,7 +536,7 @@ func (b *Bus) Read32(addr uint32) uint32 {
 			b.RIOReadCnt++
 			if b.RIOReadCnt <= 32 || b.RIOReadCnt%100000 == 0 {
 				fmt.Printf("RIO read #%d step=%d PC=0x%08X execPC=0x%08X off=0x%04X val=0x%08X cycles=0x%016X readyAt=0x%016X ptr=0x%08X\n",
-					b.RIOReadCnt, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, off, v, b.Asic.Cycles, b.Asic.RIOPollReadyAt, binary.BigEndian.Uint32(b.RAM[0x1C90:]))
+					b.RIOReadCnt, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, off, v, b.Asic.Cycles, b.Asic.VideoNext, binary.BigEndian.Uint32(b.RAM[0x1C90:]))
 			}
 		}
 		return v
@@ -989,12 +1004,8 @@ func (b *Bus) scheduleNextEvent() {
 	if len(a.IRPending) != 0 && a.IRStatCntl&1 != 0 && a.IRSample != 0 {
 		next = min(next, a.IRNextAt)
 	}
-	if a.VIDIntEnable != 0 {
-		next = min(next, a.VideoNext)
-	}
-	if compare := uint64(a.TimerCompare) * 2; compare > a.Cycles {
-		next = min(next, compare)
-	}
+	next = min(next, a.videoDue())
+	next = min(next, a.TimerNext)
 	if b.Modem.state == modemDialing || b.Modem.state == modemHandshaking {
 		next = min(next, b.Modem.deadline)
 	}

@@ -919,25 +919,10 @@ func (c *CPU) waitForInterrupt() {
 		cycles = uint64(c.COP0[Compare]-c.COP0[Count]) * 2
 	}
 	if a := c.Bus.Asic; a != nil {
-		if a.TimerCompare != 0 {
-			target := uint64(a.TimerCompare) * 2
-			if a.Cycles < target {
-				delta := target - a.Cycles
-				if cycles == 0 || delta < cycles {
-					cycles = delta
-				}
-			}
-		}
-		if a.TimIntEnable&(1<<2) != 0 {
-			target := a.SysTimerNext
-			if target == 0 && a.Cycles >= sysTimerStartCycles {
-				target = a.Cycles + sysTimerPeriodCycles
-			}
-			if target != 0 && a.Cycles < target {
-				delta := target - a.Cycles
-				if cycles == 0 || delta < cycles {
-					cycles = delta
-				}
+		if a.TimIntEnable&BUS_INT_TIM_SYSTIMER != 0 && a.Cycles < a.TimerNext {
+			delta := a.TimerNext - a.Cycles
+			if cycles == 0 || delta < cycles {
+				cycles = delta
 			}
 		}
 		if a.AudioOut.endsAt != audioIdle && a.Cycles < a.AudioOut.endsAt {
@@ -946,8 +931,8 @@ func (c *CPU) waitForInterrupt() {
 				cycles = delta
 			}
 		}
-		if a.VIDIntEnable != 0 && a.VideoNext != 0 && a.Cycles < a.VideoNext {
-			delta := a.VideoNext - a.Cycles
+		if due := a.videoDue(); a.VIDIntEnable != 0 && a.Cycles < due {
+			delta := due - a.Cycles
 			if cycles == 0 || delta < cycles {
 				cycles = delta
 			}
