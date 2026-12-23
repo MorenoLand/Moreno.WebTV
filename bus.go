@@ -24,7 +24,7 @@ type Bus struct {
 	Asic                     *SoloASIC
 	IDE                      *IDEController
 	CPU                      *CPU
-	IRInput                  chan byte
+	IRInput                  chan []uint16
 	AsicReadCnt              [0x10000]uint64
 	Tracking                 bool
 	PollCnt                  map[uint32]uint64
@@ -125,7 +125,7 @@ func NewBus() *Bus {
 	b.TraceMemory = b.TraceVideoASIC || b.TraceVideoFrame || b.TraceDevicePage || b.TraceDeviceObject || b.TracePacketQueue
 	b.TraceCPU = b.TracePage || b.TraceNullFlow || b.TraceDeviceField
 	b.Asic = NewSoloASIC()
-	b.IRInput = make(chan byte, 16)
+	b.IRInput = make(chan []uint16, 64)
 	b.Audio.samples = make(chan []byte, 2)
 	b.Asic.AudioOut.play = b.playAudio
 	b.Asic.VideoMemoryRead = func(addr uint32, dst []byte) bool {
@@ -1011,8 +1011,8 @@ func (b *Bus) Tick(cycles uint64) {
 	b.Asic.Tick(cycles)
 	if len(b.IRInput) != 0 && b.Asic.IRStatCntl&1 != 0 && b.Asic.IRSample != 0 {
 		select {
-		case command := <-b.IRInput:
-			b.Asic.QueueIRTransitions(remoteIRTransitions(command))
+		case transitions := <-b.IRInput:
+			b.Asic.QueueIRTransitions(transitions)
 		default:
 		}
 	}

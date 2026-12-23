@@ -105,10 +105,10 @@ Verified:
 Not verified / incomplete:
 
 - Busy and no-answer call results, online escape (`+++`), and modem commands the boot script does not use.
-- Audio input and soft-modem audio DMA. Live playback had no gaps in 23 s of music on the dummy audio driver with the host fully loaded; it has not been confirmed by ear.
+- Audio input and soft-modem audio DMA. The user confirmed live music playback by ear after clock pacing was added.
 - Real-time speed at one cycle per instruction. A headless 1.3B-step boot takes 52 s on a fully loaded host, down from 76 s.
 - WTVP responses, service login, and complete application boot after the update check.
-- Full keyboard/remote controls beyond the implemented Power input.
+- Dedicated keyboard and remote keys other than Power (Home, Back, Mail and similar). Their key codes are known but their actions are not mapped to host keys.
 - Cycle-accurate UART transmission and a real transmit FIFO.
 - Full video DMA clocks, CCNT advancement, queued-transfer rollover, POT-driven VSYNC completion, and graphics acceleration.
 - Several audio, display/input, device, protection, and other ASIC functions.
@@ -128,6 +128,7 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `bus.go` | RAM/ROM/device mapping, absent external-adapter default, CPU-owned input queue, modem upload/UART/TCP bridge |
 | `asic.go` | SOLO registers, IR FIFO/timing/IRQ, masked DEV status and IP2 routing, corrected video startup validity |
 | `ir_remote.go` | Firmware-compatible three-frame SIRCS-style remote command encoding |
+| `ir_keyboard.go`, `ir_keyboard_test.go` | Wireless keyboard frames, host key map, and held-key repeat |
 | `video_sdl.go` | SDL setup, F1, scanout qualification, immutable splash reference, submitted-frame captures |
 | `video_frame.go` | Active DMA snapshot access; current and next buffers are distinct concepts |
 | `ide.go` | Disk-image access and IDE device |
@@ -205,6 +206,14 @@ Older signed passes include `c20b3ca` (initial video handoff), `9e48fd6` / `eff9
 - FIFO depth 16, threshold eight, timed arrivals, sticky status. Reset is modeled as a write pulse; reserved control bits are masked.
 - CPU WAIT chooses the earliest pending IR arrival. Host input is admitted after an elapsed Tick and retained until receiver readiness, avoiding both startup loss and a WAIT/FIFO overflow race.
 - Decoder flags: `0x80001308`. Raw ring indices: `0x13B8/13BC`. Decoded indices: `0x13A8/13AC`.
+
+Wireless keyboard, from the decoder at `0x8020E930` and translator at `0x8020D884`:
+- Bit time is 771 us; marks are accepted 715-995 us per bit and spaces 555-810 us per bit. A press starts mark 3, space 1, mark 1, space 1, mark 2, space 1, mark 1, space 1; a release starts mark 3, space 1, mark 1, space 1, mark 1, space 4.
+- Then one start mark, eight scancode bits LSB first with mark as 0, and odd parity. Records carry status `0x94` for press and `0xD4` for release.
+- Scancodes index 16-bit key tables at `0x800010F0`, and `0x800011F0` while shift is down. The firmware owns shift, control, caps lock and accent state in `0x800013B0`.
+- An identical press within six ticks is ignored; repeats start after four further frames. The host sends each edge twice so the second frame moves the first past the FIFO threshold, and resends a held key every 110 ms. The real keyboard's frame spacing is unknown.
+- Verified on the original firmware: every mapped punctuation key, sampled letters and digits, shift, caps lock, Backspace, Tab, Escape and arrows produced the expected key codes. Enter on the no-line dialog's **Try Again** redialed.
+- Dialog focus moves with `0x8000` up, `0x8003` down, `0x8001` left and `0x8002` right.
 
 SIRCS timing reference: [maintained Arduino-IRremote implementation](https://github.com/Arduino-IRremote/Arduino-IRremote/blob/master/src/ir_Sony.hpp); original firmware remains authority for the WebTV identifier/command.
 
@@ -362,7 +371,7 @@ Tools/reference files:
 
 1. Answer `wtv-1800:/preregister` from original guest traffic and establish which response headers the ROM requires.
 2. Follow the resulting script and headwaiter connections to `Connecting.html` and its `CityRoad` animation.
-3. Map remote and keyboard input beyond Power so dialogs can be operated.
+3. Trace the actions behind the dedicated keyboard keys and map them to host keys.
 4. Continue reducing per-instruction cost, comparing modem command cycle counts before and after.
 5. Model CTS flow control and busy/no-answer results.
 6. Independently close hardware gaps, including DMA transaction timing/rollover/VSYNC, as evidenced.

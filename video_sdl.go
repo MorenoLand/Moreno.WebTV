@@ -183,6 +183,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 	captured := false
 	lastCapture := time.Time{}
 	event := [56]byte{}
+	held := heldKey{}
 	for {
 		data := frames.presented
 		capturePresented := false
@@ -210,17 +211,28 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 				return nil
 			}
 			if command, ok := sdlRemoteCommand(event[:]); ok {
-				select {
-				case bus.IRInput <- command:
-				default:
-				}
+				bus.sendIR(remoteIRTransitions(command))
 			}
+			bus.sendIR(held.event(event[:], time.Now()))
+		}
+		if len(bus.IRInput) == 0 {
+			bus.sendIR(held.repeat(time.Now()))
 		}
 		select {
 		case <-done:
 			done = nil
 		default:
 		}
+	}
+}
+
+func (b *Bus) sendIR(transitions []uint16) {
+	if len(transitions) == 0 {
+		return
+	}
+	select {
+	case b.IRInput <- transitions:
+	default:
 	}
 }
 

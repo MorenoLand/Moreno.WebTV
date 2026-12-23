@@ -87,7 +87,7 @@ func TestRemotePowerFramesReachThresholdInterrupt(t *testing.T) {
 
 func TestBusRetainsPowerUntilIRReceiverEnabled(t *testing.T) {
 	bus := NewBus()
-	bus.IRInput <- 0x2E
+	bus.IRInput <- remoteIRTransitions(0x2E)
 	bus.Tick(1)
 	if len(bus.IRInput) != 1 || len(bus.Asic.IRPending) != 0 {
 		t.Fatal("Power input was consumed before receiver initialization")
@@ -104,7 +104,7 @@ func TestBusPowerArrivalDoesNotOverflowDuringWait(t *testing.T) {
 	bus := NewBus()
 	bus.Asic.Write(0x4020, 1185)
 	bus.Asic.Write(0x402C, 0x3083)
-	bus.IRInput <- 0x2E
+	bus.IRInput <- remoteIRTransitions(0x2E)
 	bus.Tick(10000000)
 	if bus.Asic.IRCount != 0 || len(bus.Asic.IRPending) != 127 || bus.Asic.IRNextAt != 11185000 {
 		t.Fatal("new input was scheduled before the elapsed WAIT interval")
