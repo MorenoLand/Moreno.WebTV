@@ -179,6 +179,7 @@ func main() {
 			firstGIFDumped := false
 			gateQueueWord := binary.BigEndian.Uint32(bus.RAM[0x80A8C:])
 			synthClock := os.Getenv("WEBTV_SYNTH_CLOCK") == "1"
+			diagnostics := os.Getenv("WEBTV_TRACE_BOOT") == "1" || compatShims || synthClock || traceModemWindow || traceGateProducer || bus.TraceVideoASIC || bus.TraceDeviceObject
 			maxSteps := 650_000_000
 			if os.Getenv("WEBTV_VIDEO") != "0" {
 				maxSteps = 0
@@ -196,6 +197,15 @@ func main() {
 				}
 				if powerAtStep > 0 && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
 					fmt.Printf("IR Power state step=%d PC=0x%08X sample=%d control=0x%X FIFO=%d pending=%d reads=%d devStat=0x%X devEn=0x%X busEn=0x%X flags=%02X pulseIn=%d pulseOut=%d keyIn=%d keyOut=%d power=%02X busy=%02X\n", step, cpu.PC, bus.Asic.IRSample, bus.Asic.IRStatCntl, bus.Asic.IRCount, len(bus.Asic.IRPending), bus.Asic.ReadHits[0x4028], bus.Asic.DevIntStat, bus.Asic.DevIntEnable, bus.Asic.BusIntEnable, bus.RAM[0x1308], binary.BigEndian.Uint32(bus.RAM[0x13B8:]), binary.BigEndian.Uint32(bus.RAM[0x13BC:]), binary.BigEndian.Uint32(bus.RAM[0x13A8:]), binary.BigEndian.Uint32(bus.RAM[0x13AC:]), bus.RAM[0x224E], bus.RAM[0x2240])
+				}
+				if !diagnostics && cpu.PC != 0x80221AB8 && cpu.PC != 0x8024C098 {
+					if p := cpu.PC & 0x1FFFFFFF; p < RAM_SIZE || p >= ROM_BASE && p < ROM_BASE+uint32(ROM_MAX) {
+						if err := cpu.Step(); err != nil {
+							fmt.Fprintf(os.Stderr, "CPU error at PC=0x%08X: %v\n", cpu.PC, err)
+							break
+						}
+						continue
+					}
 				}
 				if bus.TraceVideoASIC && cpu.PC >= 0x8022BCB0 && cpu.PC < 0x8022BD30 && framebufferCallerHits < 128 {
 					framebufferCallerHits++
