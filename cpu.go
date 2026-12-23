@@ -47,6 +47,9 @@ type CPU struct {
 	LO   uint64
 	PC   uint32
 
+	FPR   [32]uint32
+	FCR31 uint32
+
 	COP0 [32]uint32
 	TLB  [NumTLB]TLBEntry
 
@@ -352,7 +355,9 @@ func (c *CPU) Step() error {
 		c.setReg32(rt, uint32(imm)<<16)
 	case 0x10:
 		c.execCOP0(rs, rt, rd, inst)
-	case 0x11, 0x12: // COP1/COP2 — NOP stubs (no FPU)
+	case 0x11:
+		c.execCOP1(pc, inst)
+	case 0x12:
 	case 0x18:
 		c.setReg(rt, rsv+uint64(int64(simmediate)))
 	case 0x19:
@@ -449,9 +454,11 @@ func (c *CPU) Step() error {
 		} else {
 			c.setReg32(rt, 0)
 		}
-	case 0x2F: // SDC1 — NOP stub (no FPU)
-	case 0x31: // LWC1 — NOP stub (no FPU)
-	case 0x35: // LDC1 — NOP stub (no FPU)
+	case 0x2F:
+	case 0x31, 0x39:
+		c.execFloatTransfer(pc, uint32(rsv)+uint32(simmediate), rt, op == 0x39)
+	case 0x35, 0x3D:
+		c.floatUnimplemented(pc)
 	case 0x37: // LD
 		addr := uint32(rsv) + uint32(simmediate)
 		hi := c.Bus.Read32(addr)
@@ -463,8 +470,6 @@ func (c *CPU) Step() error {
 			return nil
 		}
 		c.setReg(rt, uint64(lo)|(uint64(hi)<<32))
-	case 0x39: // SWC1 — NOP stub (no FPU)
-	case 0x3D: // SDC1 — NOP stub (no FPU)
 	case 0x3B: // SW (duplicate)
 		c.Bus.Write32(uint32(rsv)+uint32(simmediate), uint32(rtv))
 		if c.tlbMiss {
@@ -735,10 +740,8 @@ func (c *CPU) execSpecial(pc, inst, rs, rt, rd, shamt uint32, rsv, rtv uint64) {
 func (c *CPU) execSpecial2(inst, rs, rt, rd uint32, rsv, rtv uint64) {
 	funct := inst & 0x3F
 	switch funct {
-	case 0x00: // MADD
-		result := int64(int32(c.LO)) + int64(int32(rsv))*int64(int32(rtv))
-		c.LO = uint64(int32(result))
-		c.HI = uint64(int32(result >> 32))
+	case 0x00, 0x01:
+		c.multiplyAdd(rsv, rtv, funct == 0x01)
 		c.setReg32(rd, uint32(c.LO))
 	case 0x02: // MUL
 		result := int64(int32(rsv)) * int64(int32(rtv))

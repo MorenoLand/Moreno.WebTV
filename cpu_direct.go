@@ -6,12 +6,22 @@ import (
 )
 
 func (b *Bus) directRAM() bool {
-	return !b.PollEveryCycle && !b.TraceMemory && !b.Tracking && !b.TraceCPU && !b.TraceDeviceField && !b.SkipNullCleanup && !b.PersistModemDeviceStatus
+	return !b.PollEveryCycle && !b.TraceMemory && !b.Tracking && !b.TraceCPU && !b.TraceDeviceField && !b.SkipNullCleanup && !b.PersistModemDeviceStatus && !b.TracePage
 }
 
 func directAddress(addr, width uint32) (uint32, bool) {
 	offset := addr & 0x1FFFFFFF
 	return offset, addr>>30 == 2 && offset <= RAM_SIZE-width
+}
+
+func (b *Bus) directLoad(addr, width uint32) ([]byte, bool) {
+	if offset, ok := directAddress(addr, width); ok {
+		return b.RAM[offset : offset+width], true
+	}
+	if offset := addr&0x1FFFFFFF - ROM_BASE; addr>>30 == 2 && offset <= ROM_MAX-width {
+		return b.ROM[offset : offset+width], true
+	}
+	return nil, false
 }
 
 func (c *CPU) directSteps(limit int) uint64 {
@@ -255,20 +265,58 @@ run:
 			regs[rt] = uint64(int32(uint32(rsv) ^ inst&0xFFFF))
 		case 0x0F:
 			regs[rt] = uint64(int32(inst << 16))
+		case 0x10:
+			if rs != 0 || rd == Count || rd == Random {
+				break run
+			}
+			regs[rt] = uint64(int32(c.COP0[rd]))
+		case 0x11:
+			if c.COP0[Status]&statusCU1 == 0 {
+				break run
+			}
+			switch rs {
+			case 0x00:
+				regs[rt] = uint64(int32(c.FPR[rd]))
+			case 0x04:
+				c.FPR[rd] = uint32(rtv)
+			case 0x08:
+				if rt > 3 {
+					break run
+				}
+				if branch = c.FCR31&floatCondition != 0 == (rt&1 != 0); branch {
+					target = pc + 4 + immediate<<2
+				} else if rt&2 != 0 {
+					next = pc + 8
+				}
+			default:
+				if !c.floatOperate(inst) {
+					break run
+				}
+			}
 		case 0x18, 0x19:
 			regs[rt] = rsv + uint64(int32(immediate))
+		case 0x1C:
+			switch inst & 0x3F {
+			case 0x00, 0x01:
+				c.multiplyAdd(rsv, rtv, inst&1 != 0)
+				regs[rd] = c.LO
+			case 0x02:
+				regs[rd] = uint64(int32(uint32(rsv) * uint32(rtv)))
+			default:
+				break run
+			}
 		case 0x20:
-			p, ok := directAddress(uint32(rsv)+immediate, 1)
+			p, ok := c.Bus.directLoad(uint32(rsv)+immediate, 1)
 			if !ok {
 				break run
 			}
-			regs[rt] = uint64(int8(ram[p]))
+			regs[rt] = uint64(int8(p[0]))
 		case 0x21:
-			p, ok := directAddress(uint32(rsv)+immediate, 2)
+			p, ok := c.Bus.directLoad(uint32(rsv)+immediate, 2)
 			if !ok {
 				break run
 			}
-			regs[rt] = uint64(int16(binary.BigEndian.Uint16(ram[p : p+2])))
+			regs[rt] = uint64(int16(binary.BigEndian.Uint16(p)))
 		case 0x22:
 			addr := uint32(rsv) + immediate
 			p, ok := directAddress(addr&^3, 4)
@@ -279,23 +327,23 @@ run:
 			regs[rt] = uint64(int32(uint32(rtv)&(1<<shift-1) | binary.BigEndian.Uint32(ram[p:p+4])<<shift))
 		case 0x23:
 			addr := uint32(rsv) + immediate
-			p, ok := directAddress(addr, 4)
+			p, ok := c.Bus.directLoad(addr, 4)
 			if !ok || addr&3 != 0 {
 				break run
 			}
-			regs[rt] = uint64(int32(binary.BigEndian.Uint32(ram[p : p+4])))
+			regs[rt] = uint64(int32(binary.BigEndian.Uint32(p)))
 		case 0x24:
-			p, ok := directAddress(uint32(rsv)+immediate, 1)
+			p, ok := c.Bus.directLoad(uint32(rsv)+immediate, 1)
 			if !ok {
 				break run
 			}
-			regs[rt] = uint64(ram[p])
+			regs[rt] = uint64(p[0])
 		case 0x25:
-			p, ok := directAddress(uint32(rsv)+immediate, 2)
+			p, ok := c.Bus.directLoad(uint32(rsv)+immediate, 2)
 			if !ok {
 				break run
 			}
-			regs[rt] = uint64(binary.BigEndian.Uint16(ram[p : p+2]))
+			regs[rt] = uint64(binary.BigEndian.Uint16(p))
 		case 0x26:
 			addr := uint32(rsv) + immediate
 			p, ok := directAddress(addr&^3, 4)
@@ -323,6 +371,18 @@ run:
 				break run
 			}
 			binary.BigEndian.PutUint32(ram[p:p+4], uint32(rtv))
+		case 0x2F:
+		case 0x31, 0x39:
+			addr := uint32(rsv) + immediate
+			p, ok := directAddress(addr, 4)
+			if !ok || addr&3 != 0 || c.COP0[Status]&statusCU1 == 0 {
+				break run
+			}
+			if inst>>26 == 0x31 {
+				c.FPR[rt] = binary.BigEndian.Uint32(ram[p : p+4])
+			} else {
+				binary.BigEndian.PutUint32(ram[p:p+4], c.FPR[rt])
+			}
 		case 0x37:
 			p, ok := directAddress(uint32(rsv)+immediate, 8)
 			if !ok {
