@@ -109,6 +109,7 @@ type SoloASIC struct {
 	AudioOut     audioDMA
 	NextEvent    uint64
 	VideoNext    uint64
+	GFX          gfxUnit
 
 	I2C I2CBus
 }
@@ -145,6 +146,7 @@ const (
 	potIntEvenField = 1 << 5
 	potHintLine     = 0x9098
 	vidIntPOT       = 1 << 3
+	vidIntGFX       = 1 << 4
 )
 const irInterruptMask = 1 << 2
 
@@ -174,7 +176,7 @@ func NewSoloASIC() *SoloASIC {
 	}
 	a.I2C.SDA = 1
 	a.AudioOut.endsAt = audioIdle
-	a.VideoNext, a.TimerNext = videoFramePeriodCycles, timerWrapCycles
+	a.VideoNext, a.TimerNext, a.GFX.DoneAt = videoFramePeriodCycles, timerWrapCycles, gfxIdle
 	return a
 }
 
@@ -372,6 +374,12 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 		return a.VIDNSize
 	case 0x3014:
 		return a.VIDDMACntl
+	case 0x6060, 0x6064:
+		return a.GFX.IntEnable
+	case 0x6068, 0x606C:
+		return a.GFX.IntStat
+	case gfxControl, gfxCelsBaseMaster, gfxYMapBaseMaster, gfxInitColor, gfxYCounterInit, gfxHCounterInit, gfxActiveLines, gfxWBDStart, gfxWBDLSize, gfxWBStride, gfxWBDConfig:
+		return a.Regs[off]
 	default:
 		a.UnmodeledReadHits[off]++
 		if v, ok := a.Regs[off]; ok {
@@ -656,6 +664,21 @@ func (a *SoloASIC) Write(off, data uint32) {
 			}
 		}
 		a.RefreshVideoDMA()
+	case 0x6060:
+		a.GFX.IntEnable |= data
+		a.updateGFXInterrupt()
+	case 0x6064:
+		a.GFX.IntEnable &^= data
+	case 0x6068:
+		a.GFX.IntStat |= data
+		a.updateGFXInterrupt()
+	case 0x606C:
+		a.GFX.IntStat &^= data
+	case gfxControl, gfxWBDConfig:
+		a.Regs[off] = data
+		a.startWriteBack()
+	case gfxCelsBaseMaster, gfxYMapBaseMaster, gfxInitColor, gfxYCounterInit, gfxHCounterInit, gfxActiveLines, gfxWBDStart, gfxWBDLSize, gfxWBStride:
+		a.Regs[off] = data
 	default:
 		a.UnmodeledWriteHits[off]++
 		a.Regs[off] = data
@@ -892,12 +915,16 @@ func (a *SoloASIC) PendingIP2() bool {
 
 func (a *SoloASIC) videoDue() uint64 {
 	if a.HLineNext != 0 {
-		return min(a.HLineNext, a.VideoNext)
+		return min(a.HLineNext, a.VideoNext, a.GFX.DoneAt)
 	}
-	return a.VideoNext
+	return min(a.VideoNext, a.GFX.DoneAt)
 }
 
 func (a *SoloASIC) advanceVideo() {
+	if a.GFX.DoneAt == a.videoDue() {
+		a.finishWriteBack()
+		return
+	}
 	if a.HLineNext != 0 && a.HLineNext <= a.VideoNext {
 		a.HLineNext = 0
 		a.raisePOTInterrupt(potIntHLine)
@@ -913,7 +940,8 @@ func (a *SoloASIC) advanceVideo() {
 	if line != 0 && line < videoFrameLines && line&1 == a.VideoField&1 {
 		a.HLineNext = start + (line/2+1)*2*videoFramePeriodCycles/videoFrameLines
 	}
-	a.VIDIntStat |= a.VIDIntEnable &^ vidIntPOT
+	a.latchDisplayList()
+	a.VIDIntStat |= a.VIDIntEnable &^ (vidIntPOT | vidIntGFX)
 	a.raisePOTInterrupt(field)
 }
 

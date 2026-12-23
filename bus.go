@@ -126,6 +126,7 @@ func NewBus() *Bus {
 	b.TraceMemory = b.TraceVideoASIC || b.TraceVideoFrame || b.TraceDevicePage || b.TraceDeviceObject || b.TracePacketQueue
 	b.TraceCPU = b.TracePage || b.TraceNullFlow || b.TraceDeviceField
 	b.Asic = NewSoloASIC()
+	b.Asic.GFX.Compositor.RAM = b.RAM[:]
 	b.IRInput = make(chan []uint16, 64)
 	b.Audio.samples = make(chan []byte, 2)
 	b.Asic.AudioOut.play = b.playAudio
