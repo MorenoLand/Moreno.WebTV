@@ -62,11 +62,12 @@ type CPU struct {
 	excInDelaySlot  bool
 	tracePageLoads  uint32
 
-	Steps uint64
+	Steps      uint64
+	StepCycles uint64
 }
 
 func NewCPU(bus *Bus) *CPU {
-	c := &CPU{Bus: bus}
+	c := &CPU{Bus: bus, StepCycles: 1}
 	c.COP0[PRId] = 0x00002200   // R4640
 	c.COP0[Status] = 0x00400006 // BEV=1, EXL=1, ERL=1
 	c.COP0[Config] = 0x0080C683
@@ -196,7 +197,8 @@ func (c *CPU) execSWR(rt uint32, addr uint32) {
 }
 
 func (c *CPU) Step() error {
-	c.Steps++
+	cycles := c.StepCycles
+	c.Steps += cycles
 	if c.Bus.SkipNullCleanup && c.PC == 0x802E80C4 && c.Bus.Read32(uint32(c.Regs[16])+0x110) == 0 {
 		fmt.Printf("skipped null cleanup step=%d object=0x%08X ra=0x%08X\n", c.Steps, uint32(c.Regs[16]), uint32(c.Regs[31]))
 		c.PC = uint32(c.Regs[31])
@@ -208,10 +210,10 @@ func (c *CPU) Step() error {
 	} else {
 		c.COP0[Random] = uint32(NumTLB - 1)
 	}
-	if c.Bus.Asic.Cycles+1 < c.Bus.Asic.NextEvent {
-		c.Bus.Asic.Cycles++
+	if c.Bus.Asic.Cycles+cycles < c.Bus.Asic.NextEvent {
+		c.Bus.Asic.Cycles += cycles
 	} else {
-		c.Bus.Tick(1)
+		c.Bus.Tick(cycles)
 		if c.Bus.Asic.PendingIP2() {
 			c.COP0[Cause] |= 0x0400 // set IP2
 		} else {
@@ -220,9 +222,9 @@ func (c *CPU) Step() error {
 		c.Bus.scheduleNextEvent()
 	}
 
-	// COP0 Count increments every other cycle (each Step = 1 cycle)
-	if c.Steps&1 == 0 {
-		c.COP0[Count]++
+	// COP0 Count increments every other cycle (each Step = StepCycles cycles)
+	if ticks := uint32(c.Steps>>1 - (c.Steps-cycles)>>1); ticks != 0 {
+		c.COP0[Count] += ticks
 		if c.COP0[Compare] != 0 && c.COP0[Count] >= c.COP0[Compare] {
 			c.COP0[Cause] |= 0x8000 // set IP7 (timer interrupt pending)
 		}

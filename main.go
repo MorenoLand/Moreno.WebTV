@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const bootROMPath = "roms/bootrom.brom"
@@ -206,6 +207,7 @@ func main() {
 			synthClock := os.Getenv("WEBTV_SYNTH_CLOCK") == "1"
 			diagnostics := os.Getenv("WEBTV_TRACE_BOOT") == "1" || compatShims || synthClock || traceModemWindow || traceGateProducer || bus.TraceVideoASIC || bus.TraceDeviceObject
 			bus.PollEveryCycle = diagnostics
+			pace := clockPace{}
 			maxSteps := 650_000_000
 			if os.Getenv("WEBTV_VIDEO") != "0" {
 				maxSteps = 0
@@ -226,8 +228,15 @@ func main() {
 				}
 				if !diagnostics && fastStepPC(cpu.PC) {
 					limit := fastStepLimit(step, powerAtStep, maxSteps)
+					if bus.Audio.ready.Load() {
+						limit, cpu.StepCycles = min(limit, step+paceSteps), pace.stepCycles(step, time.Now(), bus.Audio.waited)
+					}
 					err := cpu.Step()
 					for err == nil && step+1 < limit && fastStepPC(cpu.PC) {
+						if steps := cpu.runDirect(limit - step - 1); steps != 0 {
+							step += steps
+							continue
+						}
 						step++
 						err = cpu.Step()
 					}

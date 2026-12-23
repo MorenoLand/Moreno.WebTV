@@ -18,7 +18,9 @@ const (
 	sdlInitVideo           = 0x00000020
 	sdlInitAudio           = 0x00000010
 	sdlAudioS16MSB         = 0x9010
-	audioQueueLimit        = audioSampleRate * 4 / 10
+	audioQueueLimit        = audioSampleRate * 4 / 5
+	audioQueueStart        = audioSampleRate * 4 / 10
+	audioTailWait          = 100 * time.Millisecond
 	sdlWindowShown         = 0x00000004
 	sdlRendererAccelerated = 0x00000002
 	sdlTextureStreaming    = 1
@@ -103,18 +105,31 @@ func (s *sdl2) startAudio(output *audioOutput) (func(), error) {
 	if device == 0 {
 		return nil, fmt.Errorf("SDL_OpenAudioDevice: %s", s.errorString())
 	}
-	s.pauseAudioDevice(device, 0)
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
+		playing := false
 		for {
 			select {
 			case samples := <-output.samples:
-				for s.queuedAudioSize(device) > audioQueueLimit {
+				if playing && s.queuedAudioSize(device) == 0 {
+					s.pauseAudioDevice(device, 1)
+					playing = false
+				}
+				for playing && s.queuedAudioSize(device) > audioQueueLimit {
 					time.Sleep(2 * time.Millisecond)
 				}
 				if len(samples) != 0 {
 					s.queueAudio(device, unsafe.Pointer(unsafe.SliceData(samples)), uint32(len(samples)))
+				}
+				if !playing && s.queuedAudioSize(device) >= audioQueueStart {
+					s.pauseAudioDevice(device, 0)
+					playing = true
+				}
+			case <-time.After(audioTailWait):
+				if !playing && s.queuedAudioSize(device) != 0 {
+					s.pauseAudioDevice(device, 0)
+					playing = true
 				}
 			case <-stop:
 				return

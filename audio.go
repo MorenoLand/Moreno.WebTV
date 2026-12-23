@@ -85,6 +85,7 @@ type audioOutput struct {
 	samples chan []byte
 	wav     *os.File
 	written uint32
+	waited  time.Duration
 }
 
 func (b *Bus) playAudio(buffer audioBuffer) {
@@ -95,6 +96,8 @@ func (b *Bus) playAudio(buffer audioBuffer) {
 	if b.Audio.wav != nil {
 		b.Audio.writeWAV(samples)
 	}
+	start := time.Now()
+	defer func() { b.Audio.waited += time.Since(start) }()
 	for b.Audio.ready.Load() {
 		select {
 		case b.Audio.samples <- samples:

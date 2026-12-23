@@ -105,8 +105,8 @@ Verified:
 Not verified / incomplete:
 
 - Busy and no-answer call results, online escape (`+++`), and modem commands the boot script does not use.
-- Audio input, soft-modem audio DMA, and gap-free live playback; the guest runs slower than real time while busy.
-- Real-time speed: about 18M guest instructions per second were measured with a second instance running, against a 167M-cycle guest second.
+- Audio input and soft-modem audio DMA. Live playback had no gaps in 23 s of music on the dummy audio driver with the host fully loaded; it has not been confirmed by ear.
+- Real-time speed at one cycle per instruction. A headless 1.3B-step boot takes 52 s on a fully loaded host, down from 76 s.
 - WTVP responses, service login, and complete application boot after the update check.
 - Full keyboard/remote controls beyond the implemented Power input.
 - Cycle-accurate UART transmission and a real transmit FIFO.
@@ -140,6 +140,8 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `ppp_peer.go`, `ppp_peer_test.go` | Answering LCP, PAP and IPCP peer |
 | `guest_network.go`, `guest_network_test.go` | Userspace TCP/IP behind the PPP peer, clocked by guest cycles, and service address mapping |
 | `audio.go`, `audio_test.go` | SOLO audio output DMA, sample conversion, WAV capture |
+| `cpu_direct.go`, `cpu_direct_test.go` | Batched execution of plain RAM instructions, with a randomized comparison against `Step` |
+| `pace.go`, `pace_test.go` | Live clock pacing from measured host speed |
 | `modem_flag_test.go` | Flag-byte interrupt exit and receive interrupt re-assertion |
 | `ir_remote_test.go`, `ir_test.go` | Waveform, FIFO, interrupt, host-input race, and WAIT regression tests |
 | `video_dma_test.go`, `video_sdl_test.go`, `bus_test.go`, `asic_test.go` | DMA, display selection/capture, adapter absence, and bus/interrupt regression coverage |
@@ -301,6 +303,10 @@ Audio output DMA (`audio.go`), from SOLO specification section 5.2.6:
 - `WEBTV_AUDIO_WAV=path` records the output without a window.
 
 Device event horizon: `scheduleNextEvent` lets the CPU advance the clock without polling devices until the next timed event, at most 4,096 cycles. Any device-space access or Cause write forces a poll on the next instruction. Modem command cycles and recorded audio were identical before and after.
+
+Direct execution: `runDirect` executes instructions that touch only registers and kseg0/kseg1 RAM, in batches that end before the next device event or Compare match. Anything else returns to `Step`, which remains the reference. Trace and compatibility flags that observe RAM or instructions disable it. A 1.3B-step boot produced identical audio, modem timing and all 1,240 periodic state reports.
+
+Live clock pacing: with SDL audio open, `clockPace` measures executed instructions per host second and sets `StepCycles`, from 1 to 16 machine cycles per instruction, so machine time and music hold real time on a slower host. The guest CPU is then slower than hardware relative to its devices. In a sweep of 5, 8 and 12 cycles per instruction the ROM never exhausted its audio queue; PPP and IPCP completed at 5 and 8. Headless runs keep one cycle per instruction and stay deterministic. SDL playback starts after 100 ms is queued and refills after running dry.
 
 Page assets: the city street is `/Images/CityRoad.gif` with `/Animations/CityRoad.cel` in the ROM's `Connecting.html`, which also loops `DialingWebTV.mid`. It is a different page from the update-check page shown first.
 
