@@ -80,6 +80,11 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 	if status != "200 OK" || headers["wtv-visit"][0] != serviceHome || headers["wtv-service"][0] != "reset" {
 		t.Fatalf("registration %q %v", status, headers)
 	}
+	for _, name := range []string{"wtv-input-timeout", "wtv-tvconnection-timeout"} {
+		if value := headers[name]; len(value) != 1 || value[0] != "600" {
+			t.Fatalf("%s = %q", name, value)
+		}
+	}
 	services := strings.Join(headers["wtv-service"], "\n")
 	for _, name := range []string{"wtv-1800", "wtv-home", "wtv-setup", "wtv-cookie"} {
 		if !strings.Contains(services, "name="+name+" host=10.0.2.2 port=1615 flags=0x00000004") {

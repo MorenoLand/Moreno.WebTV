@@ -16,6 +16,7 @@ const (
 	serviceFlags      = 4
 	serviceMaxBody    = 1 << 20
 	serviceHangupWait = 2 * modemSecondCycles
+	serviceIdleLimit  = 600
 	serviceHome       = "wtv-home:/home"
 	serviceHomePage   = `<html><head><title>Home</title></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="client:showtvhome">TV Home</a></p></body></html>`
 )
@@ -85,6 +86,7 @@ func answerService(request serviceRequest) (reply string, redial bool) {
 		for _, name := range []string{"wtv-1800", "wtv-head-waiter", "wtv-home", "wtv-setup", "wtv-cookie", "wtv-*"} {
 			headers = append(headers, fmt.Sprintf("wtv-service: name=%s host=%s port=%d flags=0x%08x connections=1", name, host, servicePort, serviceFlags))
 		}
+		headers = append(headers, fmt.Sprintf("wtv-input-timeout: %d", serviceIdleLimit), fmt.Sprintf("wtv-tvconnection-timeout: %d", serviceIdleLimit))
 		return serviceReply("200 OK", append(headers, "wtv-home-url: "+serviceHome, "wtv-visit: "+serviceHome), "text/html", ""), false
 	case "wtv-setup:/get", "wtv-cookie:/list":
 		return serviceReply("200 OK", nil, "text/plain", ""), false
