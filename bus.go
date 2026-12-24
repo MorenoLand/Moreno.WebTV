@@ -75,6 +75,7 @@ type Bus struct {
 	ModemLink                modemLine
 	ModemPPP                 bool
 	ModemService             string
+	ServiceLogin             serviceLogin
 	ModemFlagRead            uint8
 	PollEveryCycle           bool
 	Audio                    audioOutput

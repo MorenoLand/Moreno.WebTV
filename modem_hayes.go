@@ -369,6 +369,7 @@ func (b *Bus) answerPPP() modemLine {
 	peer := newPPPPeer()
 	peer.traceIP = b.TraceModemPPP
 	network, err := newGuestNetwork(func(destination netip.AddrPort) (net.Conn, error) {
+		peer.dialed.Store(true)
 		return b.dialService(destination, func() { peer.redial.Store(true) })
 	})
 	if err != nil {
@@ -382,7 +383,7 @@ func (b *Bus) answerPPP() modemLine {
 func (b *Bus) dialService(destination netip.AddrPort, redial func()) (net.Conn, error) {
 	if b.ModemService == "" {
 		guest, service := net.Pipe()
-		go runService(service, redial)
+		go b.ServiceLogin.run(service, redial)
 		return guest, nil
 	}
 	return net.DialTimeout("tcp", serviceAddress(destination, b.ModemService), guestDialTimeout)

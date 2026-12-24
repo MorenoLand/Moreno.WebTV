@@ -91,10 +91,10 @@ func TestServiceRedirectsWebLoginToConnectSetupAndRedials(t *testing.T) {
 func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 	connection, service := net.Pipe()
 	defer connection.Close()
-	go runService(service, func() { t.Error("login ended the call") })
+	go new(serviceLogin).run(service, func() { t.Error("login ended the call") })
 	reader := bufio.NewReader(connection)
 	status, headers, _ := serviceExchange(t, connection, reader, "GET wtv-1800:/preregister\r\nwtv-request-type: primary\r\n\r\n")
-	if status != "200 OK" || headers["wtv-visit"][0] != serviceHome || headers["wtv-service"][0] != "reset" {
+	if status != "200 OK" || headers["wtv-visit"][0] != serviceLoginURL || headers["wtv-service"][0] != "reset" {
 		t.Fatalf("registration %q %v", status, headers)
 	}
 	for _, name := range []string{"wtv-input-timeout", "wtv-tvconnection-timeout"} {
@@ -103,8 +103,8 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 		}
 	}
 	services := strings.Join(headers["wtv-service"], "\n")
-	for _, name := range []string{"wtv-1800", "wtv-home", "wtv-setup", "wtv-cookie"} {
-		if !strings.Contains(services, "name="+name+" host=10.0.2.2 port=1615 flags=0x00000004") {
+	for i, name := range []string{"wtv-1800", "wtv-head-waiter", "wtv-home", "wtv-setup", "wtv-cookie", "wtv-*"} {
+		if !strings.Contains(services, fmt.Sprintf("name=%s host=10.0.2.2 port=%d flags=0x00000004", name, servicePort+i)) {
 			t.Fatalf("%s is not announced in %q", name, services)
 		}
 	}
@@ -117,6 +117,9 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 	if status, headers, body := serviceExchange(t, connection, reader, "GET wtv-home:/home?a=1\r\n\r\n"); status != "200 OK" || headers["Content-Type"][0] != "text/html" || body != serviceHomePage {
 		t.Fatalf("home %q %v %q", status, headers, body)
 	}
+	if links := strings.Count(serviceHomePage, "<a href="); links != 4 || strings.Count(serviceHomePage, `href="file://disk/`) != 3 || !strings.Contains(serviceHomePage, `href="`+serviceTVHome+`"`) {
+		t.Fatalf("home has %d links", links)
+	}
 	if strings.Contains(serviceHomePage, `href="client:`) {
 		t.Fatal("home links straight to a client address, which the client refuses on an unencrypted page")
 	}
@@ -128,7 +131,7 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 func TestServiceRejectsOversizedBody(t *testing.T) {
 	connection, service := net.Pipe()
 	defer connection.Close()
-	go runService(service, func() {})
+	go new(serviceLogin).run(service, func() {})
 	connection.SetDeadline(time.Now().Add(5 * time.Second))
 	go io.WriteString(connection, "POST wtv-home:/home\r\nContent-Length: 99999999\r\n\r\n")
 	if reply, err := io.ReadAll(connection); err != nil || len(reply) != 0 {
@@ -155,6 +158,10 @@ func TestPPPPeerWaitsLongerForSlowGuest(t *testing.T) {
 	const login = 25 * modemSecondCycles
 	peer, now := newPPPPeer(), uint64(login)
 	peer.now = func() uint64 { return now }
+	peer.dialed.Store(true)
+	peer.closed()
+	now += 40 * modemSecondCycles
+	peer.dialed.Store(true)
 	peer.redial.Store(true)
 	peer.closed()
 	if now += login - 1; peer.closed() {
@@ -166,7 +173,7 @@ func TestPPPPeerWaitsLongerForSlowGuest(t *testing.T) {
 }
 
 func TestServiceKeepsCallOpenForOtherWebRequests(t *testing.T) {
-	reply, redial := answerService(serviceRequest{method: "GET", url: "/index.html", web: true})
+	reply, redial := new(serviceLogin).answer(serviceRequest{method: "GET", url: "/index.html", web: true})
 	if redial || !strings.HasPrefix(reply, "HTTP/1.0 404 ") {
 		t.Fatalf("redial=%v reply=%q", redial, reply)
 	}
