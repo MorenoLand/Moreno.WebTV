@@ -122,6 +122,19 @@ func TestStableVideoFrameRejectsTopBandOnlyScanout(t *testing.T) {
 	}
 }
 
+func TestStableVideoFramePresentsMostlyBlackAnimation(t *testing.T) {
+	splash := bytes.Repeat([]byte{80, 128, 80, 128}, 32*100)
+	frames := stableVideoFrame{presented: append([]byte(nil), splash...)}
+	start := time.Unix(0, 0)
+	for step := 0; step <= 12; step++ {
+		frame := append(bytes.Repeat([]byte{byte(40 + step), 90, byte(40 + step), 150}, 32*8), bytes.Repeat([]byte{16, 128, 16, 128}, 32*92)...)
+		got := frames.update(frame, start.Add(time.Duration(step)*50*time.Millisecond))
+		if step >= 3 && !bytes.Equal(got, frame) {
+			t.Fatalf("animation step %d with 8%% lit pixels was withheld", step)
+		}
+	}
+}
+
 func TestVideoFrameBytesUsesActiveVideoDMA(t *testing.T) {
 	bus := NewBus()
 	bus.RAM[0x1000] = 0x55

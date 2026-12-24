@@ -410,13 +410,12 @@ func videoFramePresentable(frame []byte) bool {
 		u, v := frame[i+1], frame[i+3]
 		if u > 170 && v > 170 {
 			magenta++
-		}
-		if y0 > 24 || y1 > 24 {
+		} else if y0 > 24 || y1 > 24 {
 			lit++
 		}
 		samples++
 	}
-	return samples != 0 && magenta*10 < samples && lit*10 >= samples
+	return samples != 0 && magenta*10 < samples && lit*100 >= samples
 }
 
 func bootSplashFrame(bus *Bus) ([]byte, error) {
