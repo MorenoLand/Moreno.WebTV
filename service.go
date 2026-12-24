@@ -24,7 +24,7 @@ const (
 	serviceTVHome     = "wtv-home:/tv"
 	serviceSetup      = "/setup"
 	serviceLoginPage  = `<html><head><title>Connecting</title><display switchtowebmode skipback nooptions><meta http-equiv="refresh" content="0; url=wtv-head-waiter:` + serviceSetup + `"></head><body bgcolor="#191919" text="#cbcbcb"><p>Connecting</p></body></html>`
-	serviceHomePage   = `<html><head><title>Home</title><display switchtowebmode></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="` + serviceTVHome + `">TV Home</a></p></body></html>`
+	serviceHomePage   = `<html><head><title>Home</title><display switchtowebmode noscroll></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33" hspace="30" vspace="60"><table cellspacing="0" cellpadding="0" width="500"><tr><td width="150" height="56"><a href="` + serviceTVHome + `"><font size="5"><b>TV Home</b></font></a><td><font color="#989898">Watch TV and change channels</font><tr><td width="150" height="56"><a href="file://disk/Browser/Games/Games.html"><font size="5"><b>Games</b></font></a><td><font color="#989898">Play the games stored on the disk</font><tr><td width="150" height="56"><a href="file://disk/Music/index.html"><font size="5"><b>Music</b></font></a><td><font color="#989898">Listen to the music stored on the disk</font><tr><td width="150" height="56"><a href="file://disk/browser/DiskFlash/tvhtmls/setup.html"><font size="5"><b>Settings</b></font></a><td><font color="#989898">Change TV, picture and dialing settings</font></table></body></html>`
 )
 
 type serviceRequest struct {

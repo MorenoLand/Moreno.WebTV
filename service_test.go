@@ -117,6 +117,9 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 	if status, headers, body := serviceExchange(t, connection, reader, "GET wtv-home:/home?a=1\r\n\r\n"); status != "200 OK" || headers["Content-Type"][0] != "text/html" || body != serviceHomePage {
 		t.Fatalf("home %q %v %q", status, headers, body)
 	}
+	if links := strings.Count(serviceHomePage, "<a href="); links != 4 || strings.Count(serviceHomePage, `href="file://disk/`) != 3 || !strings.Contains(serviceHomePage, `href="`+serviceTVHome+`"`) {
+		t.Fatalf("home has %d links", links)
+	}
 	if strings.Contains(serviceHomePage, `href="client:`) {
 		t.Fatal("home links straight to a client address, which the client refuses on an unencrypted page")
 	}
