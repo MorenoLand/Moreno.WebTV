@@ -143,3 +143,33 @@ func TestVideoFrameBytesRejectsResetVIDNStart(t *testing.T) {
 		t.Fatal("reset VID_NSTART must not expose low RAM as video")
 	}
 }
+
+func TestAltEnterTogglesFullscreenWithoutReachingGuest(t *testing.T) {
+	key := func(kind, scancode uint32, modifiers uint16, repeat byte) []byte {
+		event := make([]byte, 56)
+		binary.LittleEndian.PutUint32(event[:4], kind)
+		binary.LittleEndian.PutUint32(event[16:20], scancode)
+		binary.LittleEndian.PutUint16(event[24:26], modifiers)
+		event[13] = repeat
+		return event
+	}
+	toggle := fullscreenKey{}
+	for i, step := range []struct {
+		event                         []byte
+		toggled, consumed, fullscreen bool
+	}{
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0, 0), false, false, false},
+		{key(sdlKeyUpEvent, sdlScancodeReturn, 0, 0), false, false, false},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0x100, 0), true, true, true},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0x100, 1), false, true, true},
+		{key(sdlKeyUpEvent, sdlScancodeReturn, 0, 0), false, true, true},
+		{key(sdlKeyDownEvent, 4, 0x100, 0), false, false, true},
+		{key(sdlKeyDownEvent, sdlScancodeKeypadEnter, 0x200, 0), true, true, false},
+		{key(sdlKeyUpEvent, sdlScancodeKeypadEnter, 0x200, 0), false, true, false},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0, 0), false, false, false},
+	} {
+		if toggled, consumed := toggle.event(step.event); toggled != step.toggled || consumed != step.consumed || toggle.fullscreen != step.fullscreen {
+			t.Fatalf("step %d toggled=%v consumed=%v fullscreen=%v", i, toggled, consumed, toggle.fullscreen)
+		}
+	}
+}

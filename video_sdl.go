@@ -22,12 +22,17 @@ const (
 	audioQueueStart        = audioSampleRate * 4 / 10
 	audioTailWait          = 100 * time.Millisecond
 	sdlWindowShown         = 0x00000004
+	sdlWindowResizable     = 0x00000020
+	sdlWindowFullscreen    = 0x00001001
 	sdlRendererAccelerated = 0x00000002
 	sdlTextureStreaming    = 1
 	sdlPixelFormatYUY2     = 0x32595559
 	sdlQuitEvent           = 0x100
 	sdlKeyDownEvent        = 0x300
 	sdlKeyF1               = 1<<30 | 58
+	sdlScancodeReturn      = 40
+	sdlScancodeKeypadEnter = 88
+	sdlModifierAlt         = 0x0300
 	videoStableDuration    = 150 * time.Millisecond
 )
 
@@ -35,6 +40,11 @@ type stableVideoFrame struct {
 	candidate []byte
 	presented []byte
 	since     time.Time
+}
+
+type fullscreenKey struct {
+	scancode   uint32
+	fullscreen bool
 }
 
 type sdl2 struct {
@@ -51,6 +61,9 @@ type sdl2 struct {
 	renderClear      func(unsafe.Pointer) int32
 	renderCopy       func(unsafe.Pointer, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
 	renderPresent    func(unsafe.Pointer)
+	setLogicalSize   func(unsafe.Pointer, int32, int32) int32
+	setFullscreen    func(unsafe.Pointer, uint32) int32
+	setHint          func(*byte, *byte) int32
 	waitEventTimeout func(unsafe.Pointer, int32) int32
 	openAudioDevice  func(*byte, int32, unsafe.Pointer, unsafe.Pointer, int32) uint32
 	pauseAudioDevice func(uint32, int32)
@@ -78,6 +91,9 @@ func loadSDL2() (*sdl2, error) {
 	purego.RegisterLibFunc(&s.renderClear, uintptr(lib), "SDL_RenderClear")
 	purego.RegisterLibFunc(&s.renderCopy, uintptr(lib), "SDL_RenderCopy")
 	purego.RegisterLibFunc(&s.renderPresent, uintptr(lib), "SDL_RenderPresent")
+	purego.RegisterLibFunc(&s.setLogicalSize, uintptr(lib), "SDL_RenderSetLogicalSize")
+	purego.RegisterLibFunc(&s.setFullscreen, uintptr(lib), "SDL_SetWindowFullscreen")
+	purego.RegisterLibFunc(&s.setHint, uintptr(lib), "SDL_SetHint")
 	purego.RegisterLibFunc(&s.waitEventTimeout, uintptr(lib), "SDL_WaitEventTimeout")
 	purego.RegisterLibFunc(&s.openAudioDevice, uintptr(lib), "SDL_OpenAudioDevice")
 	purego.RegisterLibFunc(&s.pauseAudioDevice, uintptr(lib), "SDL_PauseAudioDevice")
@@ -164,7 +180,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		defer stopAudio()
 	}
 	title := []byte("Moreno.WebTV\x00")
-	window := s.createWindow(&title[0], 0x1FFF0000, 0x1FFF0000, videoWidth, videoHeight, sdlWindowShown)
+	window := s.createWindow(&title[0], 0x1FFF0000, 0x1FFF0000, videoWidth, videoHeight, sdlWindowShown|sdlWindowResizable)
 	if window == nil {
 		return fmt.Errorf("SDL_CreateWindow: %s", s.errorString())
 	}
@@ -174,6 +190,11 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		return fmt.Errorf("SDL_CreateRenderer: %s", s.errorString())
 	}
 	defer s.destroyRenderer(renderer)
+	if s.setLogicalSize(renderer, videoWidth, videoHeight) != 0 {
+		return fmt.Errorf("SDL_RenderSetLogicalSize: %s", s.errorString())
+	}
+	scaleHint, scaleLinear := []byte("SDL_RENDER_SCALE_QUALITY\x00"), []byte("linear\x00")
+	s.setHint(&scaleHint[0], &scaleLinear[0])
 	texture := s.createTexture(renderer, sdlPixelFormatYUY2, sdlTextureStreaming, videoWidth, videoHeight)
 	if texture == nil {
 		return fmt.Errorf("SDL_CreateTexture: %s", s.errorString())
@@ -184,6 +205,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 	lastCapture := time.Time{}
 	event := [56]byte{}
 	held := heldKey{}
+	fullscreen := fullscreenKey{}
 	for {
 		data := frames.presented
 		capturePresented := false
@@ -213,7 +235,14 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 			if command, ok := sdlRemoteCommand(event[:]); ok {
 				bus.sendIR(remoteIRTransitions(command))
 			}
-			bus.sendIR(held.event(event[:], time.Now()))
+			if toggled, consumed := fullscreen.event(event[:]); !consumed {
+				bus.sendIR(held.event(event[:], time.Now()))
+			} else if toggled {
+				flags := map[bool]uint32{true: sdlWindowFullscreen}[fullscreen.fullscreen]
+				if s.setFullscreen(window, flags) != 0 {
+					fmt.Fprintf(os.Stderr, "SDL_SetWindowFullscreen: %s\n", s.errorString())
+				}
+			}
 		}
 		if len(bus.IRInput) == 0 {
 			bus.sendIR(held.repeat(time.Now()))
@@ -234,6 +263,27 @@ func (b *Bus) sendIR(transitions []uint16) {
 	case b.IRInput <- transitions:
 	default:
 	}
+}
+
+func (f *fullscreenKey) event(event []byte) (toggled, consumed bool) {
+	if len(event) < 26 {
+		return false, false
+	}
+	kind, scancode := binary.LittleEndian.Uint32(event[:4]), binary.LittleEndian.Uint32(event[16:20])
+	if scancode != sdlScancodeReturn && scancode != sdlScancodeKeypadEnter {
+		return false, false
+	}
+	if f.scancode == scancode && (kind == sdlKeyUpEvent || kind == sdlKeyDownEvent && event[13] != 0) {
+		if kind == sdlKeyUpEvent {
+			f.scancode = 0
+		}
+		return false, true
+	}
+	if kind != sdlKeyDownEvent || event[13] != 0 || binary.LittleEndian.Uint16(event[24:26])&sdlModifierAlt == 0 {
+		return false, false
+	}
+	f.scancode, f.fullscreen = scancode, !f.fullscreen
+	return true, true
 }
 
 func sdlRemoteCommand(event []byte) (byte, bool) {

@@ -71,7 +71,7 @@ Remove-Item Env:WEBTV_STEPS -ErrorAction SilentlyContinue
 go run . "firmware.img"
 ~~~
 
-Run these commands from the repository root and replace firmware.img with the actual preserved image path. F1 queues remote Power On. Automatic Power is one actual IR waveform, not a RAM patch. Its scheduling value uses the **main loop iteration count**, not `cpu.Steps` or ASIC cycles.
+Run these commands from the repository root and replace firmware.img with the actual preserved image path. F1 queues remote Power On. Alt+Enter toggles full screen; the window can be resized or maximized and keeps a 4:3 picture. Automatic Power is one actual IR waveform, not a RAM patch. Its scheduling value uses the **main loop iteration count**, not `cpu.Steps` or ASIC cycles.
 
 `WEBTV_TRACE_BOOT=1` restores the per-instruction boot diagnostics; they are off by default because they consumed over half of CPU time. `WEBTV_MODEM_TCP` names the peer that answers calls; unset means an unplugged line.
 
