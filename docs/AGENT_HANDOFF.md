@@ -71,7 +71,7 @@ Remove-Item Env:WEBTV_STEPS -ErrorAction SilentlyContinue
 go run . "firmware.img"
 ~~~
 
-Run these commands from the repository root and replace firmware.img with the actual preserved image path. F1 queues remote Power On. F2 switches the picture between stretched to the window (default) and 4:3. Alt+Enter toggles full screen; the window can be resized or maximized. Automatic Power is one actual IR waveform, not a RAM patch. Its scheduling value uses the **main loop iteration count**, not `cpu.Steps` or ASIC cycles.
+Run these commands from the repository root and replace firmware.img with the actual preserved image path. F1 queues remote Power On. F2 switches the picture between stretched to the window (default) and 4:3. Alt+Enter toggles full screen; the window can be resized or maximized. Ctrl+Shift+] toggles the profiler, which records only while shown: FPS counts window frames, TPS counts guest video fields (59.94 per second at full speed), and averages, 1% lows and worst cases cover the last ten seconds. Automatic Power is one actual IR waveform, not a RAM patch. Its scheduling value uses the **main loop iteration count**, not `cpu.Steps` or ASIC cycles.
 
 `WEBTV_TRACE_BOOT=1` restores the per-instruction boot diagnostics; they are off by default because they consumed over half of CPU time. `WEBTV_MODEM_TCP` names the peer that answers calls; unset means an unplugged line.
 
@@ -144,6 +144,7 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `audio.go`, `audio_test.go` | SOLO audio output DMA, sample conversion, WAV capture |
 | `cpu_direct.go`, `cpu_direct_test.go` | Batched execution of plain RAM instructions, with a randomized comparison against `Step` |
 | `pace.go`, `pace_test.go` | Live clock pacing from measured host speed |
+| `profile.go`, `profile_overlay.go`, `profile_test.go` | Frame, tick, CPU and hot-code profiler and its overlay |
 | `modem_flag_test.go` | Flag-byte interrupt exit and receive interrupt re-assertion |
 | `ir_remote_test.go`, `ir_test.go` | Waveform, FIFO, interrupt, host-input race, and WAIT regression tests |
 | `video_dma_test.go`, `video_sdl_test.go`, `bus_test.go`, `asic_test.go` | DMA, display selection/capture, adapter absence, and bus/interrupt regression coverage |

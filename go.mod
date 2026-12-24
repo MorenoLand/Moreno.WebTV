@@ -2,7 +2,10 @@ module webtv-emulator
 
 go 1.23.1
 
-require github.com/ebitengine/purego v0.10.1
+require (
+	github.com/ebitengine/purego v0.10.1
+	golang.org/x/image v0.26.0
+)
 
 require (
 	github.com/google/btree v1.1.2 // indirect

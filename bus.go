@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -77,6 +78,7 @@ type Bus struct {
 	ModemFlagRead            uint8
 	PollEveryCycle           bool
 	Audio                    audioOutput
+	Profile                  profiler
 	ModemPeer                string
 	Modem                    *hayesModem
 	SkipNullCleanup          bool
@@ -130,6 +132,7 @@ func NewBus() *Bus {
 	b.IRInput = make(chan []uint16, 64)
 	b.Audio.samples = make(chan []byte, 2)
 	b.Asic.AudioOut.play = b.playAudio
+	b.Asic.OnVideoField = func() { b.Profile.tick(time.Now(), b.Audio.waited) }
 	b.Asic.VideoMemoryRead = func(addr uint32, dst []byte) bool {
 		if len(dst) == 0 || uint64(addr)+uint64(len(dst)) > uint64(len(b.RAM)) {
 			return false

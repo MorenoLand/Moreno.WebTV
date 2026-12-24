@@ -86,6 +86,7 @@ type audioOutput struct {
 	wav     *os.File
 	written uint32
 	waited  time.Duration
+	queued  func() time.Duration
 }
 
 func (b *Bus) playAudio(buffer audioBuffer) {

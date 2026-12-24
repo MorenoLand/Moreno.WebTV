@@ -153,7 +153,7 @@ func TestAltEnterTogglesFullscreenWithoutReachingGuest(t *testing.T) {
 		event[13] = repeat
 		return event
 	}
-	toggle := fullscreenKey{}
+	toggle := hotkey{scancodes: []uint32{sdlScancodeReturn, sdlScancodeKeypadEnter}, modifiers: []uint16{sdlModifierAlt}}
 	for i, step := range []struct {
 		event                         []byte
 		toggled, consumed, fullscreen bool
@@ -168,8 +168,8 @@ func TestAltEnterTogglesFullscreenWithoutReachingGuest(t *testing.T) {
 		{key(sdlKeyUpEvent, sdlScancodeKeypadEnter, 0x200, 0), false, true, false},
 		{key(sdlKeyDownEvent, sdlScancodeReturn, 0, 0), false, false, false},
 	} {
-		if toggled, consumed := toggle.event(step.event); toggled != step.toggled || consumed != step.consumed || toggle.fullscreen != step.fullscreen {
-			t.Fatalf("step %d toggled=%v consumed=%v fullscreen=%v", i, toggled, consumed, toggle.fullscreen)
+		if toggled, consumed := toggle.event(step.event); toggled != step.toggled || consumed != step.consumed || toggle.on != step.fullscreen {
+			t.Fatalf("step %d toggled=%v consumed=%v fullscreen=%v", i, toggled, consumed, toggle.on)
 		}
 	}
 }

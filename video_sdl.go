@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/gif"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,19 +34,27 @@ const (
 	sdlKeyF2               = 1<<30 | 59
 	sdlScancodeReturn      = 40
 	sdlScancodeKeypadEnter = 88
+	sdlScancodeBracket     = 48
+	sdlModifierShift       = 0x0003
+	sdlModifierCtrl        = 0x00C0
 	sdlModifierAlt         = 0x0300
+	sdlPixelFormatABGR8888 = 0x16762004
+	sdlBlendModeBlend      = 1
 	videoStableDuration    = 150 * time.Millisecond
 )
 
 type stableVideoFrame struct {
+	changes   int
 	candidate []byte
 	presented []byte
 	since     time.Time
 }
 
-type fullscreenKey struct {
-	scancode   uint32
-	fullscreen bool
+type hotkey struct {
+	scancodes []uint32
+	modifiers []uint16
+	held      uint32
+	on        bool
 }
 
 type sdl2 struct {
@@ -65,6 +74,9 @@ type sdl2 struct {
 	setLogicalSize   func(unsafe.Pointer, int32, int32) int32
 	setFullscreen    func(unsafe.Pointer, uint32) int32
 	setHint          func(*byte, *byte) int32
+	setBlendMode     func(unsafe.Pointer, int32) int32
+	setScaleMode     func(unsafe.Pointer, int32) int32
+	outputSize       func(unsafe.Pointer, *int32, *int32) int32
 	waitEventTimeout func(unsafe.Pointer, int32) int32
 	openAudioDevice  func(*byte, int32, unsafe.Pointer, unsafe.Pointer, int32) uint32
 	pauseAudioDevice func(uint32, int32)
@@ -95,6 +107,9 @@ func loadSDL2() (*sdl2, error) {
 	purego.RegisterLibFunc(&s.setLogicalSize, uintptr(lib), "SDL_RenderSetLogicalSize")
 	purego.RegisterLibFunc(&s.setFullscreen, uintptr(lib), "SDL_SetWindowFullscreen")
 	purego.RegisterLibFunc(&s.setHint, uintptr(lib), "SDL_SetHint")
+	purego.RegisterLibFunc(&s.setBlendMode, uintptr(lib), "SDL_SetTextureBlendMode")
+	purego.RegisterLibFunc(&s.setScaleMode, uintptr(lib), "SDL_SetTextureScaleMode")
+	purego.RegisterLibFunc(&s.outputSize, uintptr(lib), "SDL_GetRendererOutputSize")
 	purego.RegisterLibFunc(&s.waitEventTimeout, uintptr(lib), "SDL_WaitEventTimeout")
 	purego.RegisterLibFunc(&s.openAudioDevice, uintptr(lib), "SDL_OpenAudioDevice")
 	purego.RegisterLibFunc(&s.pauseAudioDevice, uintptr(lib), "SDL_PauseAudioDevice")
@@ -113,7 +128,7 @@ type sdlAudioSpec struct {
 	callback, userdata uintptr
 }
 
-func (s *sdl2) startAudio(output *audioOutput) (func(), error) {
+func (s *sdl2) startAudio(output *audioOutput, profile *profiler) (func(), error) {
 	if s.init(sdlInitAudio) != 0 {
 		return nil, fmt.Errorf("SDL_Init: %s", s.errorString())
 	}
@@ -132,6 +147,7 @@ func (s *sdl2) startAudio(output *audioOutput) (func(), error) {
 				if playing && s.queuedAudioSize(device) == 0 {
 					s.pauseAudioDevice(device, 1)
 					playing = false
+					profile.audioGap()
 				}
 				for playing && s.queuedAudioSize(device) > audioQueueLimit {
 					time.Sleep(2 * time.Millisecond)
@@ -153,6 +169,9 @@ func (s *sdl2) startAudio(output *audioOutput) (func(), error) {
 			}
 		}
 	}()
+	output.queued = func() time.Duration {
+		return time.Duration(s.queuedAudioSize(device)) * time.Second / (audioSampleRate * 4)
+	}
 	output.ready.Store(true)
 	return func() {
 		output.ready.Store(false)
@@ -175,7 +194,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		return fmt.Errorf("SDL_Init: %s", s.errorString())
 	}
 	defer s.quit()
-	if stopAudio, err := s.startAudio(&bus.Audio); err != nil {
+	if stopAudio, err := s.startAudio(&bus.Audio, &bus.Profile); err != nil {
 		fmt.Fprintf(os.Stderr, "SDL audio: %v\n", err)
 	} else {
 		defer stopAudio()
@@ -198,27 +217,47 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		return fmt.Errorf("SDL_CreateTexture: %s", s.errorString())
 	}
 	defer s.destroyTexture(texture)
+	overlayTexture := s.createTexture(renderer, sdlPixelFormatABGR8888, sdlTextureStreaming, overlayWidth, overlayHeight)
+	if overlayTexture == nil {
+		return fmt.Errorf("SDL_CreateTexture: %s", s.errorString())
+	}
+	defer s.destroyTexture(overlayTexture)
+	s.setBlendMode(overlayTexture, sdlBlendModeBlend)
+	s.setScaleMode(overlayTexture, 0)
 	frames := stableVideoFrame{presented: append([]byte(nil), splash...)}
 	captured := false
 	lastCapture := time.Time{}
 	event := [56]byte{}
 	held := heldKey{}
-	fullscreen := fullscreenKey{}
+	fullscreen := hotkey{scancodes: []uint32{sdlScancodeReturn, sdlScancodeKeypadEnter}, modifiers: []uint16{sdlModifierAlt}}
+	profiling := hotkey{scancodes: []uint32{sdlScancodeBracket}, modifiers: []uint16{sdlModifierCtrl, sdlModifierShift}}
+	overlay, timer := profileOverlay{}, frameTimer{last: time.Now()}
 	stretched := true
 	for {
 		data := frames.presented
-		capturePresented := false
+		capturePresented, changes := false, frames.changes
 		if frame, ok := videoFrameBytes(bus); ok {
 			data = frames.update(frame, time.Now())
 			capturePresented = bytes.Equal(data, frame) && !bytes.Equal(data, splash)
 		}
+		timer.mark(framePicture)
 		if s.updateTexture(texture, nil, unsafe.Pointer(unsafe.SliceData(data)), videoWidth*2) != 0 {
 			return fmt.Errorf("SDL_UpdateTexture: %s", s.errorString())
 		}
+		timer.mark(frameUpload)
 		if s.renderClear(renderer) != 0 || s.renderCopy(renderer, texture, nil, nil) != 0 {
 			return fmt.Errorf("SDL_RenderCopy: %s", s.errorString())
 		}
+		timer.mark(framePresent)
+		if profiling.on {
+			if err := s.drawOverlay(renderer, overlayTexture, &overlay, bus, stretched); err != nil {
+				return err
+			}
+			timer.mark(frameOverlay)
+		}
 		s.renderPresent(renderer)
+		timer.mark(framePresent)
+		bus.Profile.frame(timer.finish(), frames.changes != changes)
 		if os.Getenv("WEBTV_CAPTURE_VIDEO") == "1" && capturePresented && time.Since(lastCapture) >= time.Second {
 			lastCapture = time.Now()
 			writeYUY2PNG(append([]byte(nil), data...), videoWidth, videoHeight, "live_video_frame_yuy2.png")
@@ -227,6 +266,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 				fmt.Printf("Captured presented video frame VID_CSTART=0x%08X\n", bus.Asic.VIDCStart)
 			}
 		}
+		timer.mark(frameCapture)
 		if s.waitEventTimeout(unsafe.Pointer(&event[0]), 16) != 0 {
 			if binary.LittleEndian.Uint32(event[:4]) == sdlQuitEvent {
 				return nil
@@ -241,10 +281,17 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 			if command, ok := sdlRemoteCommand(event[:]); ok {
 				bus.sendIR(remoteIRTransitions(command))
 			}
-			if toggled, consumed := fullscreen.event(event[:]); !consumed {
+			fullscreenToggled, fullscreenConsumed := fullscreen.event(event[:])
+			profilingToggled, profilingConsumed := profiling.event(event[:])
+			if !fullscreenConsumed && !profilingConsumed {
 				bus.sendIR(held.event(event[:], time.Now()))
-			} else if toggled {
-				flags := map[bool]uint32{true: sdlWindowFullscreen}[fullscreen.fullscreen]
+			}
+			if profilingToggled {
+				overlay = profileOverlay{}
+				bus.Profile.activate(profiling.on, time.Now())
+			}
+			if fullscreenToggled {
+				flags := map[bool]uint32{true: sdlWindowFullscreen}[fullscreen.on]
 				if s.setFullscreen(window, flags) != 0 {
 					fmt.Fprintf(os.Stderr, "SDL_SetWindowFullscreen: %s\n", s.errorString())
 				}
@@ -253,6 +300,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		if len(bus.IRInput) == 0 {
 			bus.sendIR(held.repeat(time.Now()))
 		}
+		timer.mark(frameWait)
 		select {
 		case <-done:
 			done = nil
@@ -271,24 +319,52 @@ func (b *Bus) sendIR(transitions []uint16) {
 	}
 }
 
-func (f *fullscreenKey) event(event []byte) (toggled, consumed bool) {
+func (s *sdl2) drawOverlay(renderer, texture unsafe.Pointer, overlay *profileOverlay, bus *Bus, stretched bool) error {
+	queued := time.Duration(0)
+	if bus.Audio.ready.Load() {
+		queued = bus.Audio.queued()
+	}
+	if overlay.refresh(&bus.Profile, time.Now(), queued) && s.updateTexture(texture, nil, unsafe.Pointer(unsafe.SliceData(overlay.image.Pix)), int32(overlay.image.Stride)) != 0 {
+		return fmt.Errorf("SDL_UpdateTexture: %s", s.errorString())
+	}
+	width, height := int32(0), int32(0)
+	if s.setLogicalSize(renderer, 0, 0) != 0 || s.outputSize(renderer, &width, &height) != 0 {
+		return fmt.Errorf("SDL_GetRendererOutputSize: %s", s.errorString())
+	}
+	placement := overlayPlacement(width, height)
+	if s.renderCopy(renderer, texture, nil, unsafe.Pointer(&placement)) != 0 {
+		return fmt.Errorf("SDL_RenderCopy: %s", s.errorString())
+	}
+	width, height = pictureSize(stretched)
+	if s.setLogicalSize(renderer, width, height) != 0 {
+		return fmt.Errorf("SDL_RenderSetLogicalSize: %s", s.errorString())
+	}
+	return nil
+}
+
+func (k *hotkey) event(event []byte) (toggled, consumed bool) {
 	if len(event) < 26 {
 		return false, false
 	}
 	kind, scancode := binary.LittleEndian.Uint32(event[:4]), binary.LittleEndian.Uint32(event[16:20])
-	if scancode != sdlScancodeReturn && scancode != sdlScancodeKeypadEnter {
+	if !slices.Contains(k.scancodes, scancode) {
 		return false, false
 	}
-	if f.scancode == scancode && (kind == sdlKeyUpEvent || kind == sdlKeyDownEvent && event[13] != 0) {
+	if k.held == scancode && (kind == sdlKeyUpEvent || kind == sdlKeyDownEvent && event[13] != 0) {
 		if kind == sdlKeyUpEvent {
-			f.scancode = 0
+			k.held = 0
 		}
 		return false, true
 	}
-	if kind != sdlKeyDownEvent || event[13] != 0 || binary.LittleEndian.Uint16(event[24:26])&sdlModifierAlt == 0 {
+	if kind != sdlKeyDownEvent || event[13] != 0 {
 		return false, false
 	}
-	f.scancode, f.fullscreen = scancode, !f.fullscreen
+	for _, modifier := range k.modifiers {
+		if binary.LittleEndian.Uint16(event[24:26])&modifier == 0 {
+			return false, false
+		}
+	}
+	k.held, k.on = scancode, !k.on
 	return true, true
 }
 
@@ -322,6 +398,7 @@ func (f *stableVideoFrame) update(frame []byte, now time.Time) []byte {
 	f.candidate = append(f.candidate[:0], frame...)
 	if now.Sub(f.since) >= videoStableDuration && !bytes.Equal(f.presented, f.candidate) {
 		f.presented = append(f.presented[:0], f.candidate...)
+		f.changes++
 	}
 	return f.presented
 }

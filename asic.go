@@ -107,6 +107,7 @@ type SoloASIC struct {
 	POTIntStat   uint32
 	TimerNext    uint64
 	AudioOut     audioDMA
+	OnVideoField func()
 	NextEvent    uint64
 	VideoNext    uint64
 	GFX          gfxUnit
@@ -939,6 +940,9 @@ func (a *SoloASIC) advanceVideo() {
 	}
 	start := a.VideoNext
 	a.VideoField++
+	if a.OnVideoField != nil {
+		a.OnVideoField()
+	}
 	a.VideoNext += videoFramePeriodCycles
 	field, line := uint32(potIntEvenField), uint64(a.Regs[potHintLine])
 	if a.VideoField&1 != 0 {

@@ -207,7 +207,7 @@ func main() {
 			synthClock := os.Getenv("WEBTV_SYNTH_CLOCK") == "1"
 			diagnostics := os.Getenv("WEBTV_TRACE_BOOT") == "1" || compatShims || synthClock || traceModemWindow || traceGateProducer || bus.TraceVideoASIC || bus.TraceDeviceObject
 			bus.PollEveryCycle = diagnostics
-			pace := clockPace{}
+			pace, directSteps := clockPace{}, 0
 			maxSteps := 650_000_000
 			if os.Getenv("WEBTV_VIDEO") != "0" {
 				maxSteps = 0
@@ -226,6 +226,9 @@ func main() {
 				if powerAtStep > 0 && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
 					fmt.Printf("IR Power state step=%d PC=0x%08X sample=%d control=0x%X FIFO=%d pending=%d reads=%d devStat=0x%X devEn=0x%X busEn=0x%X flags=%02X pulseIn=%d pulseOut=%d keyIn=%d keyOut=%d power=%02X busy=%02X\n", step, cpu.PC, bus.Asic.IRSample, bus.Asic.IRStatCntl, bus.Asic.IRCount, len(bus.Asic.IRPending), bus.Asic.ReadHits[0x4028], bus.Asic.DevIntStat, bus.Asic.DevIntEnable, bus.Asic.BusIntEnable, bus.RAM[0x1308], binary.BigEndian.Uint32(bus.RAM[0x13B8:]), binary.BigEndian.Uint32(bus.RAM[0x13BC:]), binary.BigEndian.Uint32(bus.RAM[0x13A8:]), binary.BigEndian.Uint32(bus.RAM[0x13AC:]), bus.RAM[0x224E], bus.RAM[0x2240])
 				}
+				if bus.Profile.active.Load() {
+					bus.Profile.sample(cpuSample{time.Now(), step, directSteps, bus.Asic.Cycles, cpu.StepCycles, bus.Audio.waited, cpu.PC})
+				}
 				if !diagnostics && fastStepPC(cpu.PC) {
 					limit := fastStepLimit(step, powerAtStep, maxSteps)
 					if bus.Audio.ready.Load() {
@@ -235,6 +238,7 @@ func main() {
 					for err == nil && step+1 < limit && fastStepPC(cpu.PC) {
 						if steps := cpu.runDirect(limit - step - 1); steps != 0 {
 							step += steps
+							directSteps += steps
 							continue
 						}
 						step++
