@@ -45,17 +45,34 @@ func serviceExchange(t *testing.T, connection net.Conn, reader *bufio.Reader, re
 
 func TestServiceRedirectsWebLoginToConnectSetupAndRedials(t *testing.T) {
 	bus, redialed := NewBus(), make(chan struct{}, 1)
-	connection, err := bus.dialService(netip.MustParseAddrPort("192.0.2.1:1601"), func() { redialed <- struct{}{} })
-	if err != nil {
-		t.Fatal(err)
+	request := func(path string) (*http.Response, string) {
+		connection, err := bus.dialService(netip.MustParseAddrPort("192.0.2.1:1601"), func() { redialed <- struct{}{} })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		connection.SetDeadline(time.Now().Add(5 * time.Second))
+		go io.WriteString(connection, "GET "+path+" HTTP/1.0\r\nAccept-Language: en\r\n\r\n")
+		response, err := http.ReadResponse(bufio.NewReader(connection), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response, string(body)
 	}
-	defer connection.Close()
-	connection.SetDeadline(time.Now().Add(5 * time.Second))
-	go io.WriteString(connection, "GET /relogin?relogin=true HTTP/1.0\r\nAccept-Language: en\r\n\r\n")
-	response, err := http.ReadResponse(bufio.NewReader(connection), nil)
-	if err != nil {
-		t.Fatal(err)
+	response, page := request("/relogin?relogin=true")
+	_, next, _ := strings.Cut(page, "url=wtv-head-waiter:")
+	next, _, _ = strings.Cut(next, "\"")
+	if response.StatusCode != http.StatusOK || !strings.Contains(page, "<display switchtowebmode") || next != "/setup" {
+		t.Fatalf("login page %d %q", response.StatusCode, page)
 	}
+	if len(redialed) != 0 {
+		t.Fatal("call was ended before the client asked for its setup")
+	}
+	response, _ = request(next)
 	setup, err := url.Parse(response.Header.Get("Location"))
 	if err != nil {
 		t.Fatal(err)

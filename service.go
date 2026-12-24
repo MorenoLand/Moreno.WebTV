@@ -18,7 +18,9 @@ const (
 	serviceHangupWait = 2 * modemSecondCycles
 	serviceIdleLimit  = 600
 	serviceHome       = "wtv-home:/home"
-	serviceHomePage   = `<html><head><title>Home</title></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="client:showtvhome">TV Home</a></p></body></html>`
+	serviceSetup      = "/setup"
+	serviceLoginPage  = `<html><head><title>Connecting</title><display switchtowebmode skipback nooptions><meta http-equiv="refresh" content="0; url=wtv-head-waiter:` + serviceSetup + `"></head><body bgcolor="#191919" text="#cbcbcb"><p>Connecting</p></body></html>`
+	serviceHomePage   = `<html><head><title>Home</title><display switchtowebmode></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="client:showtvhome">TV Home</a></p></body></html>`
 )
 
 type serviceRequest struct {
@@ -73,7 +75,10 @@ func serviceReply(status string, headers []string, contentType, body string) str
 func answerService(request serviceRequest) (reply string, redial bool) {
 	host := netip.AddrFrom4(pppPeerAddress)
 	path, _, _ := strings.Cut(request.url, "?")
-	if request.web && path != "/relogin" {
+	if request.web && path == "/relogin" {
+		return serviceReply("HTTP/1.0 200 OK", nil, "text/html", serviceLoginPage), false
+	}
+	if request.web && path != serviceSetup {
 		return serviceReply("HTTP/1.0 404 Not Found", nil, "text/html", ""), false
 	}
 	if request.web {
