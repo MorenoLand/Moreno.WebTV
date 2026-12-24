@@ -18,9 +18,10 @@ const (
 	serviceHangupWait = 2 * modemSecondCycles
 	serviceIdleLimit  = 600
 	serviceHome       = "wtv-home:/home"
+	serviceTVHome     = "wtv-home:/tv"
 	serviceSetup      = "/setup"
 	serviceLoginPage  = `<html><head><title>Connecting</title><display switchtowebmode skipback nooptions><meta http-equiv="refresh" content="0; url=wtv-head-waiter:` + serviceSetup + `"></head><body bgcolor="#191919" text="#cbcbcb"><p>Connecting</p></body></html>`
-	serviceHomePage   = `<html><head><title>Home</title><display switchtowebmode></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="client:showtvhome">TV Home</a></p></body></html>`
+	serviceHomePage   = `<html><head><title>Home</title><display switchtowebmode></head><body bgcolor="#191919" text="#cbcbcb" link="#ffdd33" vlink="#ffdd33"><h1>Connected</h1><p>The built-in service answered this call.</p><p><a href="` + serviceTVHome + `">TV Home</a></p></body></html>`
 )
 
 type serviceRequest struct {
@@ -95,6 +96,8 @@ func answerService(request serviceRequest) (reply string, redial bool) {
 		return serviceReply("200 OK", append(headers, "wtv-home-url: "+serviceHome, "wtv-visit: "+serviceHome), "text/html", ""), false
 	case "wtv-setup:/get", "wtv-cookie:/list":
 		return serviceReply("200 OK", nil, "text/plain", ""), false
+	case serviceTVHome:
+		return serviceReply("302 Found", []string{"Location: client:gototvhome"}, "text/html", ""), false
 	case serviceHome:
 		return serviceReply("200 OK", nil, "text/html", serviceHomePage), false
 	}

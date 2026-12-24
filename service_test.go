@@ -117,6 +117,12 @@ func TestServiceKeepsConnectionThroughLogin(t *testing.T) {
 	if status, headers, body := serviceExchange(t, connection, reader, "GET wtv-home:/home?a=1\r\n\r\n"); status != "200 OK" || headers["Content-Type"][0] != "text/html" || body != serviceHomePage {
 		t.Fatalf("home %q %v %q", status, headers, body)
 	}
+	if strings.Contains(serviceHomePage, `href="client:`) {
+		t.Fatal("home links straight to a client address, which the client refuses on an unencrypted page")
+	}
+	if status, headers, _ := serviceExchange(t, connection, reader, "GET "+serviceTVHome+"\r\n\r\n"); status != "302 Found" || headers["Location"][0] != "client:gototvhome" {
+		t.Fatalf("TV home %q %v", status, headers)
+	}
 }
 
 func TestServiceRejectsOversizedBody(t *testing.T) {
