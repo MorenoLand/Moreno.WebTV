@@ -143,6 +143,7 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `service.go`, `service_test.go` | Built-in service: login redirect, registration, settings, cookies and home page |
 | `audio.go`, `audio_test.go` | SOLO audio output DMA, sample conversion, WAV capture |
 | `cpu_direct.go`, `cpu_direct_test.go` | Batched execution of plain RAM instructions, with a randomized comparison against `Step` |
+| `cpu_compile_amd64.go`, `cpu_compile_amd64.s`, `cpu_compile_test.go` | Recompiles guest code blocks to host code. Each block checks its source words on entry, so rewritten code is recompiled. Device access, floating point arithmetic and anything else unsupported goes back to the interpreter |
 | `pace.go`, `pace_test.go` | Live clock pacing from measured host speed |
 | `profile.go`, `profile_overlay.go`, `profile_test.go` | Frame, tick, CPU and hot-code profiler and its overlay |
 | `modem_flag_test.go` | Flag-byte interrupt exit and receive interrupt re-assertion |

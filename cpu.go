@@ -67,6 +67,7 @@ type CPU struct {
 
 	Steps      uint64
 	StepCycles uint64
+	directEnd  uint64
 }
 
 func NewCPU(bus *Bus) *CPU {
@@ -618,12 +619,12 @@ func (c *CPU) execSpecial(pc, inst, rs, rt, rd, shamt uint32, rsv, rtv uint64) {
 		c.LO = uint64(int32(result))
 		c.HI = uint64(int32(result >> 32))
 	case 0x1A: // DIV
-		if rtv != 0 {
+		if uint32(rtv) != 0 {
 			c.LO = uint64(int32(int32(rsv) / int32(rtv)))
 			c.HI = uint64(int32(int32(rsv) % int32(rtv)))
 		}
 	case 0x1B: // DIVU
-		if rtv != 0 {
+		if uint32(rtv) != 0 {
 			c.LO = uint64(int32(uint32(rsv) / uint32(rtv)))
 			c.HI = uint64(int32(uint32(rsv) % uint32(rtv)))
 		}

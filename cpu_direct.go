@@ -5,6 +5,8 @@ import (
 	"math/bits"
 )
 
+const compiledBlockSteps = 64
+
 func (b *Bus) directRAM() bool {
 	return !b.PollEveryCycle && !b.TraceMemory && !b.Tracking && !b.TraceCPU && !b.TraceDeviceField && !b.SkipNullCleanup && !b.PersistModemDeviceStatus && !b.TracePage
 }
@@ -60,10 +62,26 @@ func (c *CPU) advanceDirect(steps uint64) {
 }
 
 func (c *CPU) runDirect(limit int) int {
-	steps := c.directSteps(limit)
-	if steps == 0 {
-		return 0
+	steps, done := c.directSteps(limit), uint64(0)
+	c.directEnd = c.Bus.Asic.Cycles + steps*c.StepCycles
+	for done < steps {
+		done += c.runCompiled(steps - done)
+		burst := steps - done
+		if burst > compiledBlockSteps {
+			burst = 1
+		}
+		interpreted := c.interpret(burst)
+		if done += interpreted; interpreted == 0 {
+			break
+		}
 	}
+	if done != 0 {
+		c.advanceDirect(done)
+	}
+	return int(done)
+}
+
+func (c *CPU) interpret(steps uint64) uint64 {
 	regs, ram := &c.Regs, &c.Bus.RAM
 	pc, delay, target, branchPC := c.PC, c.DelaySlot, c.DelayPC, c.DelayBranchPC
 	done := uint64(0)
@@ -405,10 +423,8 @@ run:
 		pc, delay = next, branch
 		done++
 	}
-	if done == 0 {
-		return 0
+	if done != 0 {
+		c.PC, c.DelaySlot, c.DelayPC, c.DelayBranchPC = pc, delay, target, branchPC
 	}
-	c.PC, c.DelaySlot, c.DelayPC, c.DelayBranchPC = pc, delay, target, branchPC
-	c.advanceDirect(done)
-	return int(done)
+	return done
 }

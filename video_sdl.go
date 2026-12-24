@@ -267,7 +267,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 			}
 		}
 		timer.mark(frameCapture)
-		if s.waitEventTimeout(unsafe.Pointer(&event[0]), 16) != 0 {
+		for timeout := int32(16); s.waitEventTimeout(unsafe.Pointer(&event[0]), timeout) != 0; timeout = 0 {
 			if binary.LittleEndian.Uint32(event[:4]) == sdlQuitEvent {
 				return nil
 			}
