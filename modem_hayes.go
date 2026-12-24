@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -369,7 +368,9 @@ func (b *Bus) modemRespond(code int) {
 func (b *Bus) answerPPP() modemLine {
 	peer := newPPPPeer()
 	peer.traceIP = b.TraceModemPPP
-	network, err := newGuestNetwork(b.dialService)
+	network, err := newGuestNetwork(func(destination netip.AddrPort) (net.Conn, error) {
+		return b.dialService(destination, func() { peer.redial.Store(true) })
+	})
 	if err != nil {
 		fmt.Printf("guest network: %v\n", err)
 		return peer
@@ -378,9 +379,11 @@ func (b *Bus) answerPPP() modemLine {
 	return peer
 }
 
-func (b *Bus) dialService(destination netip.AddrPort) (net.Conn, error) {
+func (b *Bus) dialService(destination netip.AddrPort, redial func()) (net.Conn, error) {
 	if b.ModemService == "" {
-		return nil, errors.New("no service configured")
+		guest, service := net.Pipe()
+		go runService(service, redial)
+		return guest, nil
 	}
 	return net.DialTimeout("tcp", serviceAddress(destination, b.ModemService), guestDialTimeout)
 }

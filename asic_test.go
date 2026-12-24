@@ -329,3 +329,11 @@ func TestParallelPortDisableGatesDataAndStatus(t *testing.T) {
 		t.Fatalf("parallel enable readback=0x%08X, want zero", got)
 	}
 }
+
+func TestSmartCardSlotReadsEmpty(t *testing.T) {
+	asic := NewSoloASIC()
+	asic.Write(smartCardPins, 4)
+	if got := asic.Read(smartCardPins); got != 4|smartCardAbsent {
+		t.Fatalf("pins read 0x%X, want 0x%X", got, 4|smartCardAbsent)
+	}
+}

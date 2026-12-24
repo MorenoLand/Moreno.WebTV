@@ -89,6 +89,8 @@ func (n *guestNetwork) forward(request *tcp.ForwarderRequest, dial func(netip.Ad
 		io.Copy(remote, guest)
 		if half, ok := remote.(interface{ CloseWrite() error }); ok {
 			half.CloseWrite()
+		} else {
+			remote.Close()
 		}
 	}()
 	io.Copy(guest, remote)

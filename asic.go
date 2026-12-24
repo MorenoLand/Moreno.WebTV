@@ -128,6 +128,11 @@ type I2CBus struct {
 }
 
 const (
+	smartCardPins   = 0xAAB8
+	smartCardAbsent = 1 << 4
+)
+
+const (
 	i2cIdle = iota
 	i2cAddr
 	i2cWordAddr
@@ -194,6 +199,8 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 	switch off {
 	case 0x0000:
 		return a.ChipID
+	case smartCardPins:
+		return a.Regs[off] | smartCardAbsent
 	case 0x0004:
 		return a.CHPCntl
 	case 0x0008, 0x0108:

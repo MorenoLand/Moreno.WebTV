@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,6 +54,9 @@ type pppPeer struct {
 	traceIP       bool
 	now           func() uint64
 	polledAt      uint64
+	redial        atomic.Bool
+	openedAt      uint64
+	hangupAt      uint64
 }
 
 func newPPPPeer() *pppPeer {
@@ -96,7 +100,12 @@ func (p *pppPeer) poll() []byte {
 	return data
 }
 
-func (p *pppPeer) closed() bool { return p.terminated }
+func (p *pppPeer) closed() bool {
+	if p.redial.Swap(false) {
+		p.hangupAt = p.now() + max(serviceHangupWait, p.now()-p.openedAt)
+	}
+	return p.terminated || p.hangupAt != 0 && p.now() >= p.hangupAt
+}
 
 func (p *pppPeer) close() {
 	if p.network != nil && !p.terminated {
@@ -293,6 +302,9 @@ func (p *pppPeer) requestIPCP() {
 func (p *pppPeer) openNetwork() {
 	if p.ipcpAcked && p.ipcpAccepted && !p.networkOpen {
 		p.networkOpen = true
+		if p.now != nil {
+			p.openedAt = p.now()
+		}
 		fmt.Printf("ppp network open client=%d.%d.%d.%d\n", pppClientAddress[0], pppClientAddress[1], pppClientAddress[2], pppClientAddress[3])
 	}
 }

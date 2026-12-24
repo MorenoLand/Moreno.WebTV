@@ -6,7 +6,7 @@ Updated: 2026-12-23. This is the consolidated published handoff; workstation-spe
 
 The original boot ROM powers on through emulated infrared hardware, renders its authentic **Connecting to WebTV** page, plays its startup music, configures the built-in modem and dials `18006138199`. Without a phone line it renders its own dialog, "The phone line seems to be in use or disconnected", with **Dialing Options** and **Try Again**. With `WEBTV_MODEM_PPP=1` the call is answered in the emulator: LCP, PAP and IPCP complete, and the guest opens TCP to `10.0.0.1:1615` and sends `GET wtv-1800:/preregister`.
 
-**The current remaining boundary is the WTVP service.** The guest's first request is captured in full; nothing answers it yet. Service login and application operation beyond the boot update check are not verified.
+**The current remaining boundary is a full service login.** With the preserved disk client, a built-in service answers registration, settings, cookies and a home page inside the emulator, and the client renders that page over the emulated call. Tickets, encryption and any further service pages are not implemented.
 
 Do not start over at the old logo/standby diagnosis. Do not fabricate a page, force guest RAM/events, inject a packet-queue pointer, spoof a printer adapter, or send an invented successful carrier response.
 
@@ -107,7 +107,7 @@ Not verified / incomplete:
 - Busy and no-answer call results, online escape (`+++`), and modem commands the boot script does not use.
 - Audio input and soft-modem audio DMA. The user confirmed live music playback by ear after clock pacing was added.
 - Real-time speed at one cycle per instruction. A headless 1.3B-step boot takes 52 s on a fully loaded host, down from 76 s.
-- WTVP responses, service login, and complete application boot after the update check.
+- Service tickets, encryption, and service pages beyond the built-in home page.
 - Dedicated keyboard and remote keys other than Power (Home, Back, Mail and similar). Their key codes are known but their actions are not mapped to host keys.
 - Cycle-accurate UART transmission and a real transmit FIFO.
 - Full video DMA clocks, CCNT advancement, queued-transfer rollover, POT-driven VSYNC completion, and graphics acceleration.
@@ -140,6 +140,7 @@ Target: WebTV Plus-style SOLO machine, R4640/MIPS III CPU, 8 MB RAM, boot ROM at
 | `ppp.go`, `ppp_test.go` | HDLC framing, FCS and decoding |
 | `ppp_peer.go`, `ppp_peer_test.go` | Answering LCP, PAP and IPCP peer |
 | `guest_network.go`, `guest_network_test.go` | Userspace TCP/IP behind the PPP peer, clocked by guest cycles, and service address mapping |
+| `service.go`, `service_test.go` | Built-in service: login redirect, registration, settings, cookies and home page |
 | `audio.go`, `audio_test.go` | SOLO audio output DMA, sample conversion, WAV capture |
 | `cpu_direct.go`, `cpu_direct_test.go` | Batched execution of plain RAM instructions, with a randomized comparison against `Step` |
 | `pace.go`, `pace_test.go` | Live clock pacing from measured host speed |
@@ -298,7 +299,8 @@ Observed guest LCP: `01 id 00 0E, 02 06 00000000, 07 02, 08 02` (ACCM 0, protoco
 PPP peer and guest network (`WEBTV_MODEM_PPP=1`):
 - The peer requests ACCM 0 and PAP, and assigns `10.0.2.15` with peer `10.0.2.2`.
 - The guest Naks an IPCP request without Van Jacobson compression ten times, then accepts it. The peer rejects compression in the guest's own request.
-- `WEBTV_SERVICE=host:port` receives connections to the ROM's built-in `10.0.0.1` and `10.0.0.2`. `10.0.2.2` maps to host loopback; other destinations are dialed directly. Without `WEBTV_SERVICE` every connection is reset.
+- `WEBTV_SERVICE=host:port` receives connections to the ROM's built-in `10.0.0.1` and `10.0.0.2`. `10.0.2.2` maps to host loopback; other destinations are dialed directly. Without `WEBTV_SERVICE` the built-in service in `service.go` answers every connection and nothing leaves the machine.
+- The disk client's saved login is plain HTTP. The service redirects it to the client's own connect setup, then the peer ends the call so the client redials the built-in service. The wait before hanging up equals the time from network open to that login request, at least two seconds, because the client gives no signal when its setup is done.
 - The network stack's clock advances with guest cycles, so TCP timers match the emulated line.
 
 Flag-byte interrupt exit (inferred, not documented hardware behavior):
