@@ -54,8 +54,10 @@ type pppPeer struct {
 	traceIP       bool
 	now           func() uint64
 	polledAt      uint64
+	dialed        atomic.Bool
 	redial        atomic.Bool
 	openedAt      uint64
+	loginCycles   uint64
 	hangupAt      uint64
 }
 
@@ -101,8 +103,11 @@ func (p *pppPeer) poll() []byte {
 }
 
 func (p *pppPeer) closed() bool {
+	if p.dialed.Swap(false) && p.loginCycles == 0 {
+		p.loginCycles = p.now() - p.openedAt
+	}
 	if p.redial.Swap(false) {
-		p.hangupAt = p.now() + max(serviceHangupWait, p.now()-p.openedAt)
+		p.hangupAt = p.now() + max(serviceHangupWait, p.loginCycles)
 	}
 	return p.terminated || p.hangupAt != 0 && p.now() >= p.hangupAt
 }

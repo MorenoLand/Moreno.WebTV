@@ -155,6 +155,10 @@ func TestPPPPeerWaitsLongerForSlowGuest(t *testing.T) {
 	const login = 25 * modemSecondCycles
 	peer, now := newPPPPeer(), uint64(login)
 	peer.now = func() uint64 { return now }
+	peer.dialed.Store(true)
+	peer.closed()
+	now += 40 * modemSecondCycles
+	peer.dialed.Store(true)
 	peer.redial.Store(true)
 	peer.closed()
 	if now += login - 1; peer.closed() {
