@@ -7,6 +7,7 @@ import (
 )
 
 type SoloASIC struct {
+	TraceTimer         bool
 	ReadHits           map[uint32]uint64
 	Regs               map[uint32]uint32
 	WriteLog           map[uint32]uint32
@@ -161,6 +162,12 @@ const (
 	videoDMANextValid        = 1 << 1
 	videoDMANextValidForever = 1 << 0
 )
+
+func (a *SoloASIC) traceTimer(format string, values ...any) {
+	if a.TraceTimer {
+		fmt.Printf(format, values...)
+	}
+}
 
 func NewSoloASIC() *SoloASIC {
 	a := &SoloASIC{
@@ -437,7 +444,7 @@ func (a *SoloASIC) Write(off, data uint32) {
 	case 0x0048:
 	case 0x004C:
 		a.TimerCompare = data
-		fmt.Printf("ASIC timer compare write cycles=0x%016X count=0x%08X compare=0x%08X busEn=0x%08X timEn=0x%08X timStat=0x%08X\n",
+		a.traceTimer("ASIC timer compare write cycles=0x%016X count=0x%08X compare=0x%08X busEn=0x%08X timEn=0x%08X timStat=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), a.TimerCompare, a.BusIntEnable, a.TimIntEnable, a.TimIntStat)
 		count := a.Cycles >> 1
 		a.TimerNext = (count + uint64(data-uint32(count)-1) + 1) * 2
@@ -521,23 +528,23 @@ func (a *SoloASIC) Write(off, data uint32) {
 			a.BusIntEnable |= BUS_INT_TIMER
 		}
 		a.updateTimerInterrupt()
-		fmt.Printf("ASIC timer enable write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.traceTimer("ASIC timer enable write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x01A4:
 		a.TimIntStat &^= data
 		a.TimIntEnable &^= data
 		a.updateTimerInterrupt()
-		fmt.Printf("ASIC timer disable/ack write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.traceTimer("ASIC timer disable/ack write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x00A0:
 		a.TimIntStat |= data
 		a.updateTimerInterrupt()
-		fmt.Printf("ASIC timer stat set write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.traceTimer("ASIC timer stat set write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x019C:
 		a.TimIntStat &^= data
 		a.updateTimerInterrupt()
-		fmt.Printf("ASIC timer stat clear write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.traceTimer("ASIC timer stat clear write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x00A8:
 		a.ResetCause |= data

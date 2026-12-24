@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,7 +88,7 @@ func main() {
 	fmt.Printf("WebTV Emulator — PC=0x%08X\n", cpu.PC)
 	fmt.Printf("Running...\n")
 
-	done := make(chan struct{})
+	done, stopped := make(chan struct{}), atomic.Bool{}
 	go func() {
 		defer close(done)
 		func() {
@@ -218,12 +219,13 @@ func main() {
 					maxSteps = parsed
 				}
 			}
-			for step := 0; maxSteps == 0 || step < maxSteps; step++ {
+			tracePower := powerAtStep > 0 && os.Getenv("WEBTV_TRACE_POWER") == "1"
+			for step := 0; !stopped.Load() && (maxSteps == 0 || step < maxSteps); step++ {
 				if powerAtStep > 0 && step == powerAtStep {
 					bus.Asic.QueueIRTransitions(remoteIRTransitions(0x2E))
 					fmt.Printf("Remote Power input step=%d\n", step)
 				}
-				if powerAtStep > 0 && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
+				if tracePower && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
 					fmt.Printf("IR Power state step=%d PC=0x%08X sample=%d control=0x%X FIFO=%d pending=%d reads=%d devStat=0x%X devEn=0x%X busEn=0x%X flags=%02X pulseIn=%d pulseOut=%d keyIn=%d keyOut=%d power=%02X busy=%02X\n", step, cpu.PC, bus.Asic.IRSample, bus.Asic.IRStatCntl, bus.Asic.IRCount, len(bus.Asic.IRPending), bus.Asic.ReadHits[0x4028], bus.Asic.DevIntStat, bus.Asic.DevIntEnable, bus.Asic.BusIntEnable, bus.RAM[0x1308], binary.BigEndian.Uint32(bus.RAM[0x13B8:]), binary.BigEndian.Uint32(bus.RAM[0x13BC:]), binary.BigEndian.Uint32(bus.RAM[0x13A8:]), binary.BigEndian.Uint32(bus.RAM[0x13AC:]), bus.RAM[0x224E], bus.RAM[0x2240])
 				}
 				if bus.Profile.active.Load() {
@@ -1353,6 +1355,8 @@ func main() {
 		runtime.LockOSThread()
 		if err := showVideoFrame(bus, done); err != nil {
 			fmt.Fprintf(os.Stderr, "SDL video: %v\n", err)
+		} else {
+			stopped.Store(true)
 		}
 		runtime.UnlockOSThread()
 	}
