@@ -173,3 +173,25 @@ func TestAltEnterTogglesFullscreenWithoutReachingGuest(t *testing.T) {
 		}
 	}
 }
+
+func TestF2ChangesPictureShapeAndNotPower(t *testing.T) {
+	event := make([]byte, 56)
+	binary.LittleEndian.PutUint32(event[:4], sdlKeyDownEvent)
+	binary.LittleEndian.PutUint32(event[20:24], sdlKeyF2)
+	if !sdlKeyPressed(event, sdlKeyF2) {
+		t.Fatal("F2 press not recognized")
+	}
+	if _, ok := sdlRemoteCommand(event); ok {
+		t.Fatal("F2 emitted Power")
+	}
+	event[13] = 1
+	if sdlKeyPressed(event, sdlKeyF2) {
+		t.Fatal("key repeat changed the picture shape")
+	}
+	if width, height := pictureSize(true); width != 0 || height != 0 {
+		t.Fatalf("stretched picture is limited to %dx%d", width, height)
+	}
+	if width, height := pictureSize(false); width*3 != height*4 {
+		t.Fatalf("picture %dx%d is not 4:3", width, height)
+	}
+}

@@ -30,6 +30,7 @@ const (
 	sdlQuitEvent           = 0x100
 	sdlKeyDownEvent        = 0x300
 	sdlKeyF1               = 1<<30 | 58
+	sdlKeyF2               = 1<<30 | 59
 	sdlScancodeReturn      = 40
 	sdlScancodeKeypadEnter = 88
 	sdlModifierAlt         = 0x0300
@@ -190,9 +191,6 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		return fmt.Errorf("SDL_CreateRenderer: %s", s.errorString())
 	}
 	defer s.destroyRenderer(renderer)
-	if s.setLogicalSize(renderer, videoWidth, videoHeight) != 0 {
-		return fmt.Errorf("SDL_RenderSetLogicalSize: %s", s.errorString())
-	}
 	scaleHint, scaleLinear := []byte("SDL_RENDER_SCALE_QUALITY\x00"), []byte("linear\x00")
 	s.setHint(&scaleHint[0], &scaleLinear[0])
 	texture := s.createTexture(renderer, sdlPixelFormatYUY2, sdlTextureStreaming, videoWidth, videoHeight)
@@ -206,6 +204,7 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 	event := [56]byte{}
 	held := heldKey{}
 	fullscreen := fullscreenKey{}
+	stretched := true
 	for {
 		data := frames.presented
 		capturePresented := false
@@ -231,6 +230,13 @@ func showVideoFrame(bus *Bus, done <-chan struct{}) error {
 		if s.waitEventTimeout(unsafe.Pointer(&event[0]), 16) != 0 {
 			if binary.LittleEndian.Uint32(event[:4]) == sdlQuitEvent {
 				return nil
+			}
+			if sdlKeyPressed(event[:], sdlKeyF2) {
+				stretched = !stretched
+				width, height := pictureSize(stretched)
+				if s.setLogicalSize(renderer, width, height) != 0 {
+					return fmt.Errorf("SDL_RenderSetLogicalSize: %s", s.errorString())
+				}
 			}
 			if command, ok := sdlRemoteCommand(event[:]); ok {
 				bus.sendIR(remoteIRTransitions(command))
@@ -287,13 +293,21 @@ func (f *fullscreenKey) event(event []byte) (toggled, consumed bool) {
 }
 
 func sdlRemoteCommand(event []byte) (byte, bool) {
-	if len(event) < 24 || binary.LittleEndian.Uint32(event[:4]) != sdlKeyDownEvent || event[13] != 0 {
-		return 0, false
-	}
-	if binary.LittleEndian.Uint32(event[20:24]) == sdlKeyF1 {
+	if sdlKeyPressed(event, sdlKeyF1) {
 		return 0x2E, true
 	}
 	return 0, false
+}
+
+func sdlKeyPressed(event []byte, key uint32) bool {
+	return len(event) >= 24 && binary.LittleEndian.Uint32(event[:4]) == sdlKeyDownEvent && event[13] == 0 && binary.LittleEndian.Uint32(event[20:24]) == key
+}
+
+func pictureSize(stretched bool) (width, height int32) {
+	if stretched {
+		return 0, 0
+	}
+	return videoWidth, videoHeight
 }
 
 func (f *stableVideoFrame) update(frame []byte, now time.Time) []byte {
