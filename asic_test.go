@@ -2,23 +2,50 @@ package main
 
 import "testing"
 
-func TestRIOPollStatusWaitsAfterAck(t *testing.T) {
+func TestVideoFieldStatusLatchesUntilAcknowledged(t *testing.T) {
 	asic := NewSoloASIC()
+	for field, want := range []uint32{potIntOddField, potIntEvenField, potIntOddField} {
+		asic.Tick(videoFramePeriodCycles - 1)
+		if got := asic.Read(0x90A0); got != 0 {
+			t.Fatalf("field %d status before the boundary=0x%08X", field, got)
+		}
+		asic.Tick(1)
+		if got := asic.Read(0x90A0); got != want {
+			t.Fatalf("field %d status=0x%08X, want 0x%08X", field, got, want)
+		}
+		asic.Write(0x90A8, 0xFFFFFFFF)
+		if got := asic.Read(0x90A0); got != 0 {
+			t.Fatalf("field %d status after acknowledge=0x%08X", field, got)
+		}
+	}
+	if asic.VIDIntStat != 0 {
+		t.Fatalf("masked field reached the bus: 0x%08X", asic.VIDIntStat)
+	}
+}
 
-	if got := asic.Read(0x90A0); got != 1 {
-		t.Fatalf("initial RIO poll status=0x%08X, want ready", got)
+func TestVideoLineInterruptFiresOncePerFrame(t *testing.T) {
+	asic := NewSoloASIC()
+	asic.Write(potHintLine, 515)
+	asic.Write(0x909C, potIntHLine)
+	asic.Write(0x0088, vidIntPOT)
+	fired := 0
+	for i := 0; i < 4*videoFrameLines; i++ {
+		asic.Tick(videoFramePeriodCycles / 262)
+		if asic.PendingIP2() {
+			if fired++; asic.Read(0x90A0)&potIntHLine == 0 {
+				t.Fatalf("line interrupt without its status: 0x%08X", asic.Read(0x90A0))
+			}
+			asic.Write(0x90A8, potIntHLine)
+			asic.Write(0x0180, vidIntPOT)
+		}
 	}
-	asic.Write(0x90A8, 1)
-	if got := asic.Read(0x90A0); got != 0 {
-		t.Fatalf("RIO poll status immediately after ack=0x%08X, want not ready", got)
+	if fired != 4 {
+		t.Fatalf("line interrupt fired %d times in 4 frames", fired)
 	}
-	asic.Tick(rioPollPeriodCycles - 1)
-	if got := asic.Read(0x90A0); got != 0 {
-		t.Fatalf("RIO poll status before period elapsed=0x%08X, want not ready", got)
-	}
-	asic.Tick(1)
-	if got := asic.Read(0x90A0); got != 1 {
-		t.Fatalf("RIO poll status after period elapsed=0x%08X, want ready", got)
+	asic.Write(0x90A4, potIntHLine)
+	asic.Tick(4 * videoFramePeriodCycles)
+	if asic.PendingIP2() {
+		t.Fatal("disabled line interrupt fired")
 	}
 }
 
@@ -97,8 +124,34 @@ func TestTimerEnableUsesBusInterruptRouting(t *testing.T) {
 	}
 }
 
+func TestSystemTimerFiresOnceWhenCountMatches(t *testing.T) {
+	asic := NewSoloASIC()
+	asic.Tick(1000)
+	asic.Write(0x00A4, BUS_INT_TIM_SYSTIMER)
+	asic.Write(0x004C, 100)
+	asic.Tick(1000)
+	if asic.PendingIP2() {
+		t.Fatal("compare value behind the count fired")
+	}
+	asic.Write(0x004C, asic.Read(0x0048)+50)
+	asic.Tick(99)
+	if asic.PendingIP2() {
+		t.Fatal("system timer fired early")
+	}
+	asic.Tick(1)
+	if !asic.PendingIP2() || asic.Read(0x009C) != BUS_INT_TIM_SYSTIMER {
+		t.Fatalf("system timer match lost: status=0x%08X", asic.Read(0x009C))
+	}
+	asic.Write(0x004C, asic.Read(0x004C))
+	asic.Tick(1000)
+	if asic.PendingIP2() || asic.Read(0x009C) != 0 {
+		t.Fatalf("compare write left the timer pending: status=0x%08X", asic.Read(0x009C))
+	}
+}
+
 func TestVideoInterruptTicksAndAcknowledges(t *testing.T) {
 	asic := NewSoloASIC()
+	asic.Write(0x909C, potIntOddField|potIntEvenField)
 	asic.Write(0x0088, 0x08)
 	asic.Tick(videoFramePeriodCycles - 1)
 	if asic.VIDIntStat != 0 || asic.PendingIP2() {
@@ -160,8 +213,8 @@ func TestModemUARTReadyStatusInterrupt(t *testing.T) {
 	if bus.Asic.BusIntStat&BUS_INT_RIO == 0 {
 		t.Fatalf("pending modem status did not reassert device interrupt: stat=0x%08X", bus.Asic.BusIntStat)
 	}
-	if got := bus.modemRead8(0x18); got != 0xBB {
-		t.Fatalf("modem ready MSR = 0x%02X, want 0xBB", got)
+	if got := bus.modemRead8(0x18); got != 0x33 {
+		t.Fatalf("modem ready MSR = 0x%02X, want 0x33", got)
 	}
 	if got := bus.modemRead8(0x08); got != 0x01 {
 		t.Fatalf("cleared modem interrupt identification = 0x%02X, want 0x01", got)
@@ -274,5 +327,13 @@ func TestParallelPortDisableGatesDataAndStatus(t *testing.T) {
 	a.Write(0x422C, 0)
 	if got := a.Read(0x422C); got != 0 {
 		t.Fatalf("parallel enable readback=0x%08X, want zero", got)
+	}
+}
+
+func TestSmartCardSlotReadsEmpty(t *testing.T) {
+	asic := NewSoloASIC()
+	asic.Write(smartCardPins, 4)
+	if got := asic.Read(smartCardPins); got != 4|smartCardAbsent {
+		t.Fatalf("pins read 0x%X, want 0x%X", got, 4|smartCardAbsent)
 	}
 }

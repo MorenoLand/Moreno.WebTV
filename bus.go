@@ -6,16 +6,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	RAM_SIZE                  = 8 * 1024 * 1024
-	RAM_APERTURE              = 64 * 1024 * 1024
-	ROM_MAX                   = 16 * 1024 * 1024
-	ROM_BASE                  = 0x1F000000
-	GLOBAL_MASK               = 0x1FFFFFFF
-	modemSRAMSize             = 0x40000
-	modemNoCarrierDelayCycles = 10000
+	RAM_SIZE      = 8 * 1024 * 1024
+	RAM_APERTURE  = 64 * 1024 * 1024
+	ROM_MAX       = 16 * 1024 * 1024
+	ROM_BASE      = 0x1F000000
+	romBankSize   = 8 * 1024 * 1024
+	GLOBAL_MASK   = 0x1FFFFFFF
+	modemSRAMSize = 0x40000
 )
 
 type Bus struct {
@@ -25,7 +26,7 @@ type Bus struct {
 	Asic                     *SoloASIC
 	IDE                      *IDEController
 	CPU                      *CPU
-	IRInput                  chan byte
+	IRInput                  chan []uint16
 	AsicReadCnt              [0x10000]uint64
 	Tracking                 bool
 	PollCnt                  map[uint32]uint64
@@ -70,10 +71,16 @@ type Bus struct {
 	ModemDLM                 uint8
 	ModemBackdoor            bool
 	ModemReadyAt             uint64
-	ModemNoCarrierAt         uint64
-	ModemNoCarrierQueued     bool
 	ModemNoCarrier           bool
-	ModemLink                *modemTCPLink
+	ModemLink                modemLine
+	ModemPPP                 bool
+	ModemService             string
+	ModemFlagRead            uint8
+	PollEveryCycle           bool
+	Audio                    audioOutput
+	Profile                  profiler
+	ModemPeer                string
+	Modem                    *hayesModem
 	SkipNullCleanup          bool
 	TraceNullFlow            bool
 	TraceNullCount           uint32
@@ -106,6 +113,8 @@ type Bus struct {
 	TracePacketQueue         bool
 	PacketQueueTraceCount    uint32
 	ProbeModemQueue          bool
+	TraceMemory              bool
+	TraceCPU                 bool
 	ModemQueueProbePtr       uint32
 	ModemQueueProbeMask      uint32
 	ModemQueueProbeSeeded    bool
@@ -115,9 +124,16 @@ func NewBus() *Bus {
 	modemDeviceStatus, forceModemDeviceStatus := modemDeviceStatusFromEnv()
 	modemDeviceField18C, modemDeviceField190, persistModemDeviceFields := modemDeviceFieldsFromEnv()
 	modemQueueProbePtr, modemQueueProbeMask, probeModemQueue := modemQueueProbeFromEnv()
-	b := &Bus{SkipNullCleanup: os.Getenv("WEBTV_SKIP_NULL_CLEANUP") == "1", TraceNullFlow: os.Getenv("WEBTV_TRACE_NULL_FLOW") == "1", TraceDeviceField: os.Getenv("WEBTV_TRACE_DEVICE_FIELD") == "1", TracePage: os.Getenv("WEBTV_TRACE_PAGE") == "1", TraceWebTVPort: os.Getenv("WEBTV_TRACE_WTV_PORT") == "1", TraceRIOControl: os.Getenv("WEBTV_TRACE_RIO_CONTROL") == "1", TraceVideoASIC: os.Getenv("WEBTV_TRACE_VIDEO") == "1", TraceVideoFrame: os.Getenv("WEBTV_TRACE_VIDEO_FRAME") == "1", TraceModemTX: os.Getenv("WEBTV_TRACE_MODEM_TX") == "1", TraceModemPPP: os.Getenv("WEBTV_TRACE_MODEM_PPP") == "1", TraceDeviceObject: os.Getenv("WEBTV_TRACE_DEVICE_OBJECT") == "1", TraceDevicePage: os.Getenv("WEBTV_TRACE_DEVICE_PAGE") == "1", TracePacketQueue: os.Getenv("WEBTV_TRACE_PACKET_QUEUE") == "1", SyntheticPPP: os.Getenv("WEBTV_SYNTHETIC_PPP") == "1", CompatShims: os.Getenv("WEBTV_COMPAT_SHIMS") == "1", ForceModemDeviceStatus: forceModemDeviceStatus, PersistModemDeviceStatus: os.Getenv("WEBTV_PERSIST_MODEM_STATUS") == "1", ModemDeviceStatus: modemDeviceStatus, PersistModemDeviceFields: persistModemDeviceFields, ModemDeviceField18C: modemDeviceField18C, ModemDeviceField190: modemDeviceField190, ProbeModemQueue: probeModemQueue, ModemQueueProbePtr: modemQueueProbePtr, ModemQueueProbeMask: modemQueueProbeMask, ModemNoCarrier: os.Getenv("WEBTV_MODEM_NO_CARRIER") == "1", ModemFirmware: make(map[uint32]byte)}
+	b := &Bus{SkipNullCleanup: os.Getenv("WEBTV_SKIP_NULL_CLEANUP") == "1", TraceNullFlow: os.Getenv("WEBTV_TRACE_NULL_FLOW") == "1", TraceDeviceField: os.Getenv("WEBTV_TRACE_DEVICE_FIELD") == "1", TracePage: os.Getenv("WEBTV_TRACE_PAGE") == "1", TraceWebTVPort: os.Getenv("WEBTV_TRACE_WTV_PORT") == "1", TraceRIOControl: os.Getenv("WEBTV_TRACE_RIO_CONTROL") == "1", TraceVideoASIC: os.Getenv("WEBTV_TRACE_VIDEO") == "1", TraceVideoFrame: os.Getenv("WEBTV_TRACE_VIDEO_FRAME") == "1", TraceModemTX: os.Getenv("WEBTV_TRACE_MODEM_TX") == "1", TraceModemPPP: os.Getenv("WEBTV_TRACE_MODEM_PPP") == "1", TraceDeviceObject: os.Getenv("WEBTV_TRACE_DEVICE_OBJECT") == "1", TraceDevicePage: os.Getenv("WEBTV_TRACE_DEVICE_PAGE") == "1", TracePacketQueue: os.Getenv("WEBTV_TRACE_PACKET_QUEUE") == "1", SyntheticPPP: os.Getenv("WEBTV_SYNTHETIC_PPP") == "1", CompatShims: os.Getenv("WEBTV_COMPAT_SHIMS") == "1", ForceModemDeviceStatus: forceModemDeviceStatus, PersistModemDeviceStatus: os.Getenv("WEBTV_PERSIST_MODEM_STATUS") == "1", ModemDeviceStatus: modemDeviceStatus, PersistModemDeviceFields: persistModemDeviceFields, ModemDeviceField18C: modemDeviceField18C, ModemDeviceField190: modemDeviceField190, ProbeModemQueue: probeModemQueue, ModemQueueProbePtr: modemQueueProbePtr, ModemQueueProbeMask: modemQueueProbeMask, ModemNoCarrier: os.Getenv("WEBTV_MODEM_NO_CARRIER") == "1", ModemPeer: os.Getenv("WEBTV_MODEM_TCP"), ModemPPP: os.Getenv("WEBTV_MODEM_PPP") == "1", ModemService: os.Getenv("WEBTV_SERVICE"), Modem: newHayesModem(), ModemFirmware: make(map[uint32]byte)}
+	b.TraceMemory = b.TraceVideoASIC || b.TraceVideoFrame || b.TraceDevicePage || b.TraceDeviceObject || b.TracePacketQueue
+	b.TraceCPU = b.TracePage || b.TraceNullFlow || b.TraceDeviceField
 	b.Asic = NewSoloASIC()
-	b.IRInput = make(chan byte, 16)
+	b.Asic.TraceTimer = os.Getenv("WEBTV_TRACE_TIMER") == "1"
+	b.Asic.GFX.Compositor.RAM = b.RAM[:]
+	b.IRInput = make(chan []uint16, 64)
+	b.Audio.samples = make(chan []byte, 2)
+	b.Asic.AudioOut.play = b.playAudio
+	b.Asic.OnVideoField = func() { b.Profile.tick(time.Now(), b.Audio.waited) }
 	b.Asic.VideoMemoryRead = func(addr uint32, dst []byte) bool {
 		if len(dst) == 0 || uint64(addr)+uint64(len(dst)) > uint64(len(b.RAM)) {
 			return false
@@ -188,6 +204,20 @@ func (b *Bus) LoadBootROM(bank0, bank1 []byte) {
 		}
 	}
 	b.ROMSz = uint32(size) * 2
+	b.aliasBootROM()
+}
+
+func (b *Bus) aliasBootROM() {
+	size := int(b.ROMSz)
+	if size == 0 || size > romBankSize || size&(size-1) != 0 {
+		return
+	}
+	image := b.ROM[0xC00000 : 0xC00000+min(size, ROM_MAX-0xC00000)]
+	for offset := romBankSize; offset < ROM_MAX; offset += size {
+		if offset != 0xC00000 {
+			copy(b.ROM[offset:], image)
+		}
+	}
 }
 
 func (b *Bus) phys(addr uint32) uint32 {
@@ -393,12 +423,17 @@ func modemSRAMOffset(p, width uint32) (uint32, bool) {
 
 func (b *Bus) Read8(addr uint32) uint8 {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if rp, ok := ramMirror(p, 1); ok {
 		v := b.RAM[rp]
-		b.traceVideoTableRead(rp, 1, uint32(v))
-		b.traceDevicePage("read", rp, 1, uint32(v))
-		b.traceModemGlobal("read", rp, 1, uint32(v))
-		b.tracePacketQueue("read", rp, 1, uint32(v))
+		if b.TraceMemory {
+			b.traceVideoTableRead(rp, 1, uint32(v))
+			b.traceDevicePage("read", rp, 1, uint32(v))
+			b.traceModemGlobal("read", rp, 1, uint32(v))
+			b.tracePacketQueue("read", rp, 1, uint32(v))
+		}
 		return v
 	}
 	if p >= ROM_BASE && p < ROM_BASE+uint32(ROM_MAX) {
@@ -429,12 +464,17 @@ func (b *Bus) Read8(addr uint32) uint8 {
 
 func (b *Bus) Read16(addr uint32) uint16 {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if rp, ok := ramMirror(p, 2); ok {
 		v := binary.BigEndian.Uint16(b.RAM[rp:])
-		b.traceVideoTableRead(rp, 2, uint32(v))
-		b.traceDevicePage("read", rp, 2, uint32(v))
-		b.traceModemGlobal("read", rp, 2, uint32(v))
-		b.tracePacketQueue("read", rp, 2, uint32(v))
+		if b.TraceMemory {
+			b.traceVideoTableRead(rp, 2, uint32(v))
+			b.traceDevicePage("read", rp, 2, uint32(v))
+			b.traceModemGlobal("read", rp, 2, uint32(v))
+			b.tracePacketQueue("read", rp, 2, uint32(v))
+		}
 		return v
 	}
 	if p >= ROM_BASE && p < ROM_BASE+uint32(ROM_MAX)-1 {
@@ -468,6 +508,9 @@ func (b *Bus) Read16(addr uint32) uint16 {
 
 func (b *Bus) Read32(addr uint32) uint32 {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if b.PersistModemDeviceStatus {
 		switch p {
 		case 0x588:
@@ -490,12 +533,15 @@ func (b *Bus) Read32(addr uint32) uint32 {
 		}
 		off := p & 0xFFFF
 		v := b.Asic.Read(off)
+		if b.ModemFlagRead != 0 {
+			v = b.modemFlagStatusRead(off, v)
+		}
 		b.traceRIOControl("read", off, 4, v)
 		if off == 0x90A0 && b.CPU != nil {
 			b.RIOReadCnt++
 			if b.RIOReadCnt <= 32 || b.RIOReadCnt%100000 == 0 {
 				fmt.Printf("RIO read #%d step=%d PC=0x%08X execPC=0x%08X off=0x%04X val=0x%08X cycles=0x%016X readyAt=0x%016X ptr=0x%08X\n",
-					b.RIOReadCnt, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, off, v, b.Asic.Cycles, b.Asic.RIOPollReadyAt, binary.BigEndian.Uint32(b.RAM[0x1C90:]))
+					b.RIOReadCnt, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, off, v, b.Asic.Cycles, b.Asic.VideoNext, binary.BigEndian.Uint32(b.RAM[0x1C90:]))
 			}
 		}
 		return v
@@ -512,11 +558,13 @@ func (b *Bus) Read32(addr uint32) uint32 {
 	}
 	if rp, ok := ramMirror(p, 4); ok {
 		v := binary.BigEndian.Uint32(b.RAM[rp:])
-		b.traceVideoTableRead(rp, 4, v)
-		b.traceDevicePage("read", rp, 4, v)
-		b.traceDeviceObjectRead(rp, v)
-		b.traceModemGlobal("read", rp, 4, v)
-		b.tracePacketQueue("read", rp, 4, v)
+		if b.TraceMemory {
+			b.traceVideoTableRead(rp, 4, v)
+			b.traceDevicePage("read", rp, 4, v)
+			b.traceDeviceObjectRead(rp, v)
+			b.traceModemGlobal("read", rp, 4, v)
+			b.tracePacketQueue("read", rp, 4, v)
+		}
 		if b.Tracking && ((rp >= 0x710000 && rp <= 0x71FFFF) || (rp >= 0x7F0000 && rp <= 0x7FFFFF)) {
 			b.PollCnt[rp]++
 		}
@@ -555,6 +603,9 @@ func (b *Bus) tracePageRead(p, width uint32) {
 
 func (b *Bus) Write8(addr, val uint32) {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if b.TraceDeviceField && p >= 0x1E20 && p < 0x1E2C && b.CPU != nil {
 		fmt.Printf("decoder-registry write8 step=%d pc=0x%08X inst=0x%08X addr=0x%08X val=0x%02X\n", b.CPU.Steps, b.CPU.excPC, b.Read32(b.CPU.excPC), p, val&0xFF)
 	}
@@ -565,11 +616,13 @@ func (b *Bus) Write8(addr, val uint32) {
 		fmt.Printf("factory-global write8 step=%d pc=0x%08X inst=0x%08X val=0x%02X\n", b.CPU.Steps, b.CPU.excPC, b.Read32(b.CPU.excPC), val&0xFF)
 	}
 	if rp, ok := ramMirror(p, 1); ok {
-		b.traceVideoFrameWrite(rp, 1, val&0xFF)
-		b.traceDevicePage("write", rp, 1, val&0xFF)
-		b.traceDeviceObjectWrite(rp, 1, val&0xFF)
-		b.traceModemGlobal("write", rp, 1, val&0xFF)
-		b.tracePacketQueue("write", rp, 1, val&0xFF)
+		if b.TraceMemory {
+			b.traceVideoFrameWrite(rp, 1, val&0xFF)
+			b.traceDevicePage("write", rp, 1, val&0xFF)
+			b.traceDeviceObjectWrite(rp, 1, val&0xFF)
+			b.traceModemGlobal("write", rp, 1, val&0xFF)
+			b.tracePacketQueue("write", rp, 1, val&0xFF)
+		}
 		if b.Tracking && ((rp >= 0x330 && rp <= 0x590) || (rp >= 0x288 && rp <= 0x28B) || (rp >= 0x101C && rp <= 0x101F) || (rp >= 0x16A0 && rp <= 0x16A3) || (rp >= 0x1710 && rp <= 0x171B) || (rp >= 0x17A0 && rp <= 0x17A3) || (rp >= 0x1904 && rp <= 0x1909) || (rp >= 0x1930 && rp <= 0x1933) || (rp >= 0x1CF0 && rp <= 0x1CF7) || (rp >= 0x2240 && rp <= 0x224E) || (rp >= 0x2730 && rp <= 0x2733) || (rp >= 0x6340 && rp <= 0x6343) || (rp >= 0x6754 && rp <= 0x6757) || (rp >= 0x7E930 && rp <= 0x7E960) || (rp >= 0x80A88 && rp <= 0x80A98) || (rp >= 0xA510 && rp <= 0xA690) || rp == 0x1E74) && b.CPU != nil {
 			fmt.Printf("RAM watch8 PC=0x%08X execPC=0x%08X inst=0x%08X addr=0x%08X phys=0x%08X val=0x%02X\n",
 				b.CPU.PC, b.CPU.excPC, b.Read32(b.CPU.excPC), addr, rp, val&0xFF)
@@ -606,6 +659,9 @@ func (b *Bus) Write8(addr, val uint32) {
 
 func (b *Bus) Write16(addr, val uint32) {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if b.TraceDeviceField && p < 0x1E2C && p+1 >= 0x1E20 && b.CPU != nil {
 		fmt.Printf("decoder-registry write16 step=%d pc=0x%08X inst=0x%08X addr=0x%08X val=0x%04X\n", b.CPU.Steps, b.CPU.excPC, b.Read32(b.CPU.excPC), p, val&0xFFFF)
 	}
@@ -616,11 +672,13 @@ func (b *Bus) Write16(addr, val uint32) {
 		fmt.Printf("factory-global write16 step=%d pc=0x%08X inst=0x%08X addr=0x%08X val=0x%04X\n", b.CPU.Steps, b.CPU.excPC, b.Read32(b.CPU.excPC), p, val&0xFFFF)
 	}
 	if rp, ok := ramMirror(p, 2); ok {
-		b.traceVideoFrameWrite(rp, 2, val&0xFFFF)
-		b.traceDevicePage("write", rp, 2, val&0xFFFF)
-		b.traceDeviceObjectWrite(rp, 2, val&0xFFFF)
-		b.traceModemGlobal("write", rp, 2, val&0xFFFF)
-		b.tracePacketQueue("write", rp, 2, val&0xFFFF)
+		if b.TraceMemory {
+			b.traceVideoFrameWrite(rp, 2, val&0xFFFF)
+			b.traceDevicePage("write", rp, 2, val&0xFFFF)
+			b.traceDeviceObjectWrite(rp, 2, val&0xFFFF)
+			b.traceModemGlobal("write", rp, 2, val&0xFFFF)
+			b.tracePacketQueue("write", rp, 2, val&0xFFFF)
+		}
 		if b.Tracking && ((rp <= 0x590 && rp+1 >= 0x330) || (rp <= 0x28B && rp+1 >= 0x288) || (rp <= 0x101F && rp+1 >= 0x101C) || (rp <= 0x16A3 && rp+1 >= 0x16A0) || (rp <= 0x171B && rp+1 >= 0x1710) || (rp <= 0x17A3 && rp+1 >= 0x17A0) || (rp <= 0x1909 && rp+1 >= 0x1904) || (rp <= 0x1933 && rp+1 >= 0x1930) || (rp <= 0x1CF7 && rp+1 >= 0x1CF0) || (rp <= 0x224E && rp+1 >= 0x2240) || (rp <= 0x2733 && rp+1 >= 0x2730) || (rp <= 0x6343 && rp+1 >= 0x6340) || (rp <= 0x6757 && rp+1 >= 0x6754) || (rp <= 0x7E960 && rp+1 >= 0x7E930) || (rp <= 0x80A98 && rp+1 >= 0x80A88) || (rp <= 0xA690 && rp+1 >= 0xA510) || (rp <= 0x1E74 && rp+1 >= 0x1E74)) && b.CPU != nil {
 			fmt.Printf("RAM watch16 PC=0x%08X execPC=0x%08X inst=0x%08X addr=0x%08X phys=0x%08X val=0x%04X\n",
 				b.CPU.PC, b.CPU.excPC, b.Read32(b.CPU.excPC), addr, rp, val&0xFFFF)
@@ -657,6 +715,9 @@ func (b *Bus) Write16(addr, val uint32) {
 
 func (b *Bus) Write32(addr, val uint32) {
 	p := b.phys(addr)
+	if p >= deviceSpace {
+		b.Asic.NextEvent = 0
+	}
 	if b.TraceDeviceField && p < 0x1E2C && p+3 >= 0x1E20 && b.CPU != nil {
 		fmt.Printf("decoder-registry write32 step=%d pc=0x%08X inst=0x%08X addr=0x%08X val=0x%08X\n", b.CPU.Steps, b.CPU.excPC, b.Read32(b.CPU.excPC), p, val)
 	}
@@ -680,11 +741,13 @@ func (b *Bus) Write32(addr, val uint32) {
 		return
 	}
 	if rp, ok := ramMirror(p, 4); ok {
-		b.traceVideoFrameWrite(rp, 4, val)
-		b.traceDevicePage("write", rp, 4, val)
-		b.traceDeviceObjectWrite(rp, 4, val)
-		b.traceModemGlobal("write", rp, 4, val)
-		b.tracePacketQueue("write", rp, 4, val)
+		if b.TraceMemory {
+			b.traceVideoFrameWrite(rp, 4, val)
+			b.traceDevicePage("write", rp, 4, val)
+			b.traceDeviceObjectWrite(rp, 4, val)
+			b.traceModemGlobal("write", rp, 4, val)
+			b.tracePacketQueue("write", rp, 4, val)
+		}
 		if b.Tracking && ((rp <= 0x590 && rp+3 >= 0x330) || (rp <= 0x28B && rp+3 >= 0x288) || (rp <= 0x101F && rp+3 >= 0x101C) || (rp <= 0x16A3 && rp+3 >= 0x16A0) || (rp <= 0x171B && rp+3 >= 0x1710) || (rp <= 0x17A3 && rp+3 >= 0x17A0) || (rp <= 0x1907 && rp+3 >= 0x18F0) || (rp <= 0x1933 && rp+3 >= 0x1930) || (rp <= 0x1CF7 && rp+3 >= 0x1CF0) || (rp <= 0x224E && rp+3 >= 0x2240) || (rp <= 0x2733 && rp+3 >= 0x2730) || (rp <= 0x6343 && rp+3 >= 0x6340) || (rp <= 0x6757 && rp+3 >= 0x6754) || (rp <= 0x7E960 && rp+3 >= 0x7E930) || (rp <= 0x80A98 && rp+3 >= 0x80A88) || (rp <= 0xA690 && rp+3 >= 0xA510) || (rp <= 0x1E74 && rp+3 >= 0x1E74) || (rp <= 0xEEDD0 && rp+3 >= 0xEEDA8) || (rp <= 0xF0B93 && rp+3 >= 0xF0B70)) && b.CPU != nil {
 			fmt.Printf("RAM watch32 PC=0x%08X execPC=0x%08X inst=0x%08X addr=0x%08X phys=0x%08X val=0x%08X\n",
 				b.CPU.PC, b.CPU.excPC, b.Read32(b.CPU.excPC), addr, rp, val)
@@ -733,6 +796,10 @@ func (b *Bus) modemRead8(off uint32) uint8 {
 		}
 		v = b.ModemRX[0]
 		b.ModemRX = b.ModemRX[1:]
+		b.ModemFlagRead = 0
+		if v == pppFlag {
+			b.ModemFlagRead = 1
+		}
 		if len(b.ModemRX) == 0 && b.ModemStage == 1 {
 			b.ModemStage = 2
 			b.ModemStageAt = b.ModemWriteCnt
@@ -824,9 +891,7 @@ func (b *Bus) modemWrite(off, val, width uint32) {
 				b.ModemTXTraceCount++
 				fmt.Printf("modem post-carrier tx #%d step=%d PC=0x%08X execPC=0x%08X val=0x%02X\n", b.ModemTXTraceCount, b.CPU.Steps, b.CPU.PC, b.CPU.excPC, ch)
 			}
-			if b.ModemLink != nil {
-				b.ModemLink.send([]byte{ch})
-			}
+			b.modemCommandWrite(ch)
 			if ch == 0x7E {
 				if b.ModemPPPBytes != 0 && b.CPU != nil {
 					fmt.Printf("modem PPP frame step=%d bytes=%d\n", b.CPU.Steps, b.ModemPPPBytes)
@@ -900,21 +965,19 @@ func (b *Bus) modemWrite(off, val, width uint32) {
 	case 0x0C:
 		b.ModemLCR = uint8(val)
 	case 0x10:
+		if b.ModemMCR&1 != 0 && val&1 == 0 && b.Modem.options["&D"] >= 2 {
+			b.modemHangup()
+		}
 		b.ModemMCR = uint8(val)
 		old := b.ModemMSR & 0xF0
 		current := old
 		if b.ModemStage >= 4 && b.ModemMCR&3 == 3 {
-			if b.ModemNoCarrier {
-				if !b.ModemNoCarrierQueued && b.ModemNoCarrierAt == 0 {
-					b.ModemNoCarrierAt = b.Asic.Cycles + modemNoCarrierDelayCycles
-				}
-			} else if current == 0 && b.ModemReadyAt == 0 {
+			if current&0x30 == 0 && b.ModemReadyAt == 0 {
 				b.ModemReadyAt = b.Asic.Cycles + 10000
 			}
 		} else {
-			current = 0
+			current &= 0x80
 			b.ModemReadyAt = 0
-			b.ModemNoCarrierAt = 0
 		}
 		delta := b.ModemMSR & 0x0F
 		b.ModemMSR = current | delta
@@ -931,49 +994,62 @@ func (b *Bus) modemWrite(off, val, width uint32) {
 	}
 }
 
+const (
+	deviceSpace     = 0x04000000
+	maxEventHorizon = 4096
+)
+
+func (b *Bus) scheduleNextEvent() {
+	a := b.Asic
+	if b.PollEveryCycle {
+		a.NextEvent = 0
+		return
+	}
+	next := a.Cycles + maxEventHorizon
+	if len(a.IRPending) != 0 && a.IRStatCntl&1 != 0 && a.IRSample != 0 {
+		next = min(next, a.IRNextAt)
+	}
+	next = min(next, a.videoDue())
+	next = min(next, a.TimerNext)
+	if b.Modem.state == modemDialing || b.Modem.state == modemHandshaking {
+		next = min(next, b.Modem.deadline)
+	}
+	if len(b.ModemWireRX) != 0 && len(b.ModemRX) == 0 {
+		next = min(next, b.ModemNextRXAt)
+	}
+	if b.ModemReadyAt != 0 {
+		next = min(next, b.ModemReadyAt)
+	}
+	a.NextEvent = min(next, a.AudioOut.endsAt)
+}
+
 func (b *Bus) Tick(cycles uint64) {
 	b.Asic.Tick(cycles)
-	if b.Asic.IRStatCntl&1 != 0 && b.Asic.IRSample != 0 {
+	if len(b.IRInput) != 0 && b.Asic.IRStatCntl&1 != 0 && b.Asic.IRSample != 0 {
 		select {
-		case command := <-b.IRInput:
-			b.Asic.QueueIRTransitions(remoteIRTransitions(command))
+		case transitions := <-b.IRInput:
+			b.Asic.QueueIRTransitions(transitions)
 		default:
 		}
 	}
-	b.pollModemLink()
-	b.releaseModemRX()
+	if b.Modem.state > modemOffHook {
+		b.modemTick()
+	}
+	if len(b.ModemWireRX) != 0 {
+		b.releaseModemRX()
+	}
 	if b.ModemReadyAt != 0 && b.Asic.Cycles >= b.ModemReadyAt {
 		b.ModemReadyAt = 0
 		old := b.ModemMSR & 0xF0
-		b.ModemMSR = 0xB0 | b.ModemMSR&0x0F
+		b.ModemMSR |= 0x30
 		if old&0x10 == 0 {
 			b.ModemMSR |= 0x01
 		}
 		if old&0x20 == 0 {
 			b.ModemMSR |= 0x02
 		}
-		if old&0x80 == 0 {
-			b.ModemMSR |= 0x08
-		}
-	}
-	if b.ModemNoCarrierAt != 0 && b.Asic.Cycles >= b.ModemNoCarrierAt {
-		b.ModemNoCarrierAt = 0
-		b.ModemNoCarrierQueued = true
-		b.queueModemWireRX([]byte("\r\nNO CARRIER\r\n"))
-		if b.CPU != nil {
-			fmt.Printf("modem no-carrier queued step=%d\n", b.CPU.Steps)
-		}
 	}
 	b.updateModemIRQ()
-}
-
-func (b *Bus) pollModemLink() {
-	if b.ModemLink == nil || b.ModemStage < 4 {
-		return
-	}
-	if data := b.ModemLink.poll(); len(data) != 0 {
-		b.queueModemWireRX(data)
-	}
 }
 
 func (b *Bus) queueModemRX(data []byte) {
@@ -994,6 +1070,10 @@ func (b *Bus) queueModemWireRX(data []byte) {
 			fmt.Printf("modem PPP RX frame #%d step=%d protocol=0x%04X infoBytes=%d\n", b.ModemPPPFrames, b.CPU.Steps, packet.Protocol, len(packet.Information))
 		}
 	}
+	b.queueModemSerialRX(data)
+}
+
+func (b *Bus) queueModemSerialRX(data []byte) {
 	b.ModemWireRX = append(b.ModemWireRX, data...)
 	if b.ModemNextRXAt == 0 || b.ModemNextRXAt <= b.Asic.Cycles {
 		b.ModemNextRXAt = b.Asic.Cycles + modemCharCycles
@@ -1027,6 +1107,17 @@ func (b *Bus) releaseModemRX() {
 	b.ModemWireRX = b.ModemWireRX[1:]
 	b.ModemNextRXAt = b.Asic.Cycles + modemCharCycles
 	b.updateModemIRQ()
+}
+
+func (b *Bus) modemFlagStatusRead(off, value uint32) uint32 {
+	switch {
+	case off == 0x0014:
+		b.ModemFlagRead = 2
+	case off == 0x0008 && b.ModemFlagRead == 2:
+		b.ModemFlagRead = 0
+		return 0x01
+	}
+	return value
 }
 
 func (b *Bus) updateModemIRQ() {

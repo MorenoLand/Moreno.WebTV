@@ -1,9 +1,9 @@
 package main
 
 import (
+	"context"
 	"net"
 	"sync"
-	"time"
 )
 
 type modemTCPLink struct {
@@ -14,12 +14,23 @@ type modemTCPLink struct {
 	once sync.Once
 }
 
-func dialModemTCP(address string) (*modemTCPLink, error) {
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	return newModemTCPLink(conn), nil
+func callModemTCP(address string) (chan *modemTCPLink, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := make(chan *modemTCPLink)
+	go func() {
+		defer close(calls)
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		if err != nil {
+			return
+		}
+		link := newModemTCPLink(conn)
+		select {
+		case calls <- link:
+		case <-ctx.Done():
+			link.close()
+		}
+	}()
+	return calls, cancel
 }
 
 func newModemTCPLink(conn net.Conn) *modemTCPLink {
@@ -89,6 +100,15 @@ func (l *modemTCPLink) stop() {
 		close(l.done)
 		_ = l.conn.Close()
 	})
+}
+
+func (l *modemTCPLink) closed() bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *modemTCPLink) close() {

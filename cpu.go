@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/bits"
 )
@@ -46,6 +47,9 @@ type CPU struct {
 	LO   uint64
 	PC   uint32
 
+	FPR   [32]uint32
+	FCR31 uint32
+
 	COP0 [32]uint32
 	TLB  [NumTLB]TLBEntry
 
@@ -61,11 +65,13 @@ type CPU struct {
 	excInDelaySlot  bool
 	tracePageLoads  uint32
 
-	Steps uint64
+	Steps      uint64
+	StepCycles uint64
+	directEnd  uint64
 }
 
 func NewCPU(bus *Bus) *CPU {
-	c := &CPU{Bus: bus}
+	c := &CPU{Bus: bus, StepCycles: 1}
 	c.COP0[PRId] = 0x00002200   // R4640
 	c.COP0[Status] = 0x00400006 // BEV=1, EXL=1, ERL=1
 	c.COP0[Config] = 0x0080C683
@@ -195,7 +201,8 @@ func (c *CPU) execSWR(rt uint32, addr uint32) {
 }
 
 func (c *CPU) Step() error {
-	c.Steps++
+	cycles := c.StepCycles
+	c.Steps += cycles
 	if c.Bus.SkipNullCleanup && c.PC == 0x802E80C4 && c.Bus.Read32(uint32(c.Regs[16])+0x110) == 0 {
 		fmt.Printf("skipped null cleanup step=%d object=0x%08X ra=0x%08X\n", c.Steps, uint32(c.Regs[16]), uint32(c.Regs[31]))
 		c.PC = uint32(c.Regs[31])
@@ -207,20 +214,24 @@ func (c *CPU) Step() error {
 	} else {
 		c.COP0[Random] = uint32(NumTLB - 1)
 	}
-	c.Bus.Tick(1)
+	if c.Bus.Asic.Cycles+cycles < c.Bus.Asic.NextEvent {
+		c.Bus.Asic.Cycles += cycles
+	} else {
+		c.Bus.Tick(cycles)
+		if c.Bus.Asic.PendingIP2() {
+			c.COP0[Cause] |= 0x0400 // set IP2
+		} else {
+			c.COP0[Cause] &^= 0x0400 // clear IP2
+		}
+		c.Bus.scheduleNextEvent()
+	}
 
-	// COP0 Count increments every other cycle (each Step = 1 cycle)
-	if c.Steps&1 == 0 {
-		c.COP0[Count]++
+	// COP0 Count increments every other cycle (each Step = StepCycles cycles)
+	if ticks := uint32(c.Steps>>1 - (c.Steps-cycles)>>1); ticks != 0 {
+		c.COP0[Count] += ticks
 		if c.COP0[Compare] != 0 && c.COP0[Count] >= c.COP0[Compare] {
 			c.COP0[Cause] |= 0x8000 // set IP7 (timer interrupt pending)
 		}
-	}
-
-	if c.Bus.Asic.PendingIP2() {
-		c.COP0[Cause] |= 0x0400 // set IP2
-	} else {
-		c.COP0[Cause] &^= 0x0400 // clear IP2
 	}
 
 	pc := c.PC
@@ -232,67 +243,21 @@ func (c *CPU) Step() error {
 	}
 	c.tlbMiss = false
 
-	if c.checkInterrupts() {
+	if c.COP0[Cause]&c.COP0[Status]&0xFF00 != 0 && c.checkInterrupts() {
 		return nil
 	}
 
-	inst := c.Bus.Read32(pc)
-
-	if c.tlbMiss {
-		return nil
-	}
-	if c.Bus.TracePage && pc >= 0x80233260 && pc < 0x80233420 {
-		fmt.Printf("startup-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[31]))
-	}
-	if c.Bus.TracePage && pc >= 0x806DF100 && pc < 0x806DF240 {
-		fmt.Printf("connecting-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[31]))
-	}
-	if c.Bus.TracePage && c.tracePageLoads < 64 && pc != 0x802C4738 {
-		op := inst >> 26
-		if op == 0x20 || op == 0x21 || op == 0x23 || op == 0x24 || op == 0x25 {
-			rs := (inst >> 21) & 0x1F
-			addr := uint32(c.Regs[rs] + uint64(int64(int16(inst))))
-			p := addr & 0x1FFFFFFF
-			if (p >= 0x1FD239F4 && p < 0x1FD23B98) || (p >= 0x1FD2FC34 && p < 0x1FD2FE2D) || (p >= 0x1FD17554 && p < 0x1FD1AD84) || (p >= 0x1FD1AD88 && p < 0x1FD1C0A2) {
-				c.tracePageLoads++
-				fmt.Printf("page payload load %02d step=%d pc=0x%08X inst=0x%08X addr=0x%08X phys=0x%08X ra=0x%08X\n", c.tracePageLoads, c.Steps, pc, inst, addr, p, uint32(c.Regs[31]))
-			}
+	var inst uint32
+	if offset := pc & 0x1FFFFFFF; pc >= 0x80000000 && pc < 0xC0000000 && offset <= RAM_SIZE-4 && !c.Bus.TraceMemory && !c.Bus.Tracking {
+		inst = binary.BigEndian.Uint32(c.Bus.RAM[offset:])
+	} else {
+		inst = c.Bus.Read32(pc)
+		if c.tlbMiss {
+			return nil
 		}
 	}
-	if c.Bus.TraceNullFlow && pc >= 0x802E8080 && pc < 0x802E8100 && c.Bus.TraceNullCount < 64 {
-		fmt.Printf("null-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X s3=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X v0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[18]), uint32(c.Regs[19]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[2]), uint32(c.Regs[31]))
-		c.Bus.TraceNullCount++
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x8026D6C0 && pc < 0x8026D7DC && c.Bus.TraceNullCount < 4096 {
-		fmt.Printf("resource-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[31]))
-		c.Bus.TraceNullCount++
-	}
-	if c.Bus.TraceDeviceField && c.Steps >= 45_600_000 && pc >= 0x8026D24C && pc < 0x8026D3C0 && c.Bus.TraceFactoryCount < 256 {
-		fmt.Printf("factory-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[18]), uint32(c.Regs[31]))
-		c.Bus.TraceFactoryCount++
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x8026C288 && pc < 0x8026C318 && c.Bus.TraceRegistryInitCount < 64 {
-		fmt.Printf("registry-init step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X a0=0x%08X a1=0x%08X s0=0x%08X s1=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[31]))
-		c.Bus.TraceRegistryInitCount++
-	}
-	if c.Bus.TraceDeviceField && pc == 0x802E8D0C {
-		fmt.Printf("factory-manager-init step=%d a0=0x%08X ra=0x%08X\n", c.Steps, uint32(c.Regs[4]), uint32(c.Regs[31]))
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x802FBB40 && pc < 0x802FBBC0 && c.Bus.TraceFatalCount < 64 {
-		fmt.Printf("fatal-callback step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[31]))
-		c.Bus.TraceFatalCount++
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x802FB5E0 && pc < 0x802FB640 && c.Bus.TraceCallbackPrepCount < 64 {
-		fmt.Printf("callback-prep step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[29]), uint32(c.Regs[31]))
-		c.Bus.TraceCallbackPrepCount++
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x802FB500 && pc < 0x802FB640 && uint32(c.Regs[5]) == 0x8034845C && c.Bus.TraceCallbackOriginCount < 96 {
-		fmt.Printf("callback-origin step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[29]), uint32(c.Regs[31]))
-		c.Bus.TraceCallbackOriginCount++
-	}
-	if c.Bus.TraceDeviceField && pc >= 0x802FC680 && pc < 0x802FC780 && c.Steps >= 38_700_000 && c.Steps < 38_800_000 && c.Bus.TraceTimerEventCount < 96 {
-		fmt.Printf("timer-event step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[29]), uint32(c.Regs[31]))
-		c.Bus.TraceTimerEventCount++
+	if c.Bus.TraceCPU {
+		c.traceStep(pc, inst)
 	}
 
 	if c.DelaySlot {
@@ -391,7 +356,9 @@ func (c *CPU) Step() error {
 		c.setReg32(rt, uint32(imm)<<16)
 	case 0x10:
 		c.execCOP0(rs, rt, rd, inst)
-	case 0x11, 0x12: // COP1/COP2 — NOP stubs (no FPU)
+	case 0x11:
+		c.execCOP1(pc, inst)
+	case 0x12:
 	case 0x18:
 		c.setReg(rt, rsv+uint64(int64(simmediate)))
 	case 0x19:
@@ -488,9 +455,11 @@ func (c *CPU) Step() error {
 		} else {
 			c.setReg32(rt, 0)
 		}
-	case 0x2F: // SDC1 — NOP stub (no FPU)
-	case 0x31: // LWC1 — NOP stub (no FPU)
-	case 0x35: // LDC1 — NOP stub (no FPU)
+	case 0x2F:
+	case 0x31, 0x39:
+		c.execFloatTransfer(pc, uint32(rsv)+uint32(simmediate), rt, op == 0x39)
+	case 0x35, 0x3D:
+		c.floatUnimplemented(pc)
 	case 0x37: // LD
 		addr := uint32(rsv) + uint32(simmediate)
 		hi := c.Bus.Read32(addr)
@@ -502,8 +471,6 @@ func (c *CPU) Step() error {
 			return nil
 		}
 		c.setReg(rt, uint64(lo)|(uint64(hi)<<32))
-	case 0x39: // SWC1 — NOP stub (no FPU)
-	case 0x3D: // SDC1 — NOP stub (no FPU)
 	case 0x3B: // SW (duplicate)
 		c.Bus.Write32(uint32(rsv)+uint32(simmediate), uint32(rtv))
 		if c.tlbMiss {
@@ -525,6 +492,62 @@ func (c *CPU) Step() error {
 
 	c.Regs[0] = 0
 	return nil
+}
+
+func (c *CPU) traceStep(pc, inst uint32) {
+	if c.Bus.TracePage && pc >= 0x80233260 && pc < 0x80233420 {
+		fmt.Printf("startup-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[31]))
+	}
+	if c.Bus.TracePage && pc >= 0x806DF100 && pc < 0x806DF240 {
+		fmt.Printf("connecting-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[31]))
+	}
+	if c.Bus.TracePage && c.tracePageLoads < 64 && pc != 0x802C4738 {
+		op := inst >> 26
+		if op == 0x20 || op == 0x21 || op == 0x23 || op == 0x24 || op == 0x25 {
+			rs := (inst >> 21) & 0x1F
+			addr := uint32(c.Regs[rs] + uint64(int64(int16(inst))))
+			p := addr & 0x1FFFFFFF
+			if (p >= 0x1FD239F4 && p < 0x1FD23B98) || (p >= 0x1FD2FC34 && p < 0x1FD2FE2D) || (p >= 0x1FD17554 && p < 0x1FD1AD84) || (p >= 0x1FD1AD88 && p < 0x1FD1C0A2) {
+				c.tracePageLoads++
+				fmt.Printf("page payload load %02d step=%d pc=0x%08X inst=0x%08X addr=0x%08X phys=0x%08X ra=0x%08X\n", c.tracePageLoads, c.Steps, pc, inst, addr, p, uint32(c.Regs[31]))
+			}
+		}
+	}
+	if c.Bus.TraceNullFlow && pc >= 0x802E8080 && pc < 0x802E8100 && c.Bus.TraceNullCount < 64 {
+		fmt.Printf("null-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X s3=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X v0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[18]), uint32(c.Regs[19]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[2]), uint32(c.Regs[31]))
+		c.Bus.TraceNullCount++
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x8026D6C0 && pc < 0x8026D7DC && c.Bus.TraceNullCount < 4096 {
+		fmt.Printf("resource-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[31]))
+		c.Bus.TraceNullCount++
+	}
+	if c.Bus.TraceDeviceField && c.Steps >= 45_600_000 && pc >= 0x8026D24C && pc < 0x8026D3C0 && c.Bus.TraceFactoryCount < 256 {
+		fmt.Printf("factory-flow step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[18]), uint32(c.Regs[31]))
+		c.Bus.TraceFactoryCount++
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x8026C288 && pc < 0x8026C318 && c.Bus.TraceRegistryInitCount < 64 {
+		fmt.Printf("registry-init step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X a0=0x%08X a1=0x%08X s0=0x%08X s1=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[31]))
+		c.Bus.TraceRegistryInitCount++
+	}
+	if c.Bus.TraceDeviceField && pc == 0x802E8D0C {
+		fmt.Printf("factory-manager-init step=%d a0=0x%08X ra=0x%08X\n", c.Steps, uint32(c.Regs[4]), uint32(c.Regs[31]))
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x802FBB40 && pc < 0x802FBBC0 && c.Bus.TraceFatalCount < 64 {
+		fmt.Printf("fatal-callback step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s0=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[16]), uint32(c.Regs[31]))
+		c.Bus.TraceFatalCount++
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x802FB5E0 && pc < 0x802FB640 && c.Bus.TraceCallbackPrepCount < 64 {
+		fmt.Printf("callback-prep step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[29]), uint32(c.Regs[31]))
+		c.Bus.TraceCallbackPrepCount++
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x802FB500 && pc < 0x802FB640 && uint32(c.Regs[5]) == 0x8034845C && c.Bus.TraceCallbackOriginCount < 96 {
+		fmt.Printf("callback-origin step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[29]), uint32(c.Regs[31]))
+		c.Bus.TraceCallbackOriginCount++
+	}
+	if c.Bus.TraceDeviceField && pc >= 0x802FC680 && pc < 0x802FC780 && c.Steps >= 38_700_000 && c.Steps < 38_800_000 && c.Bus.TraceTimerEventCount < 96 {
+		fmt.Printf("timer-event step=%d pc=0x%08X inst=0x%08X delay=%t target=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X a3=0x%08X s0=0x%08X s1=0x%08X sp=0x%08X ra=0x%08X\n", c.Steps, pc, inst, c.DelaySlot, c.DelayPC, uint32(c.Regs[2]), uint32(c.Regs[3]), uint32(c.Regs[4]), uint32(c.Regs[5]), uint32(c.Regs[6]), uint32(c.Regs[7]), uint32(c.Regs[16]), uint32(c.Regs[17]), uint32(c.Regs[29]), uint32(c.Regs[31]))
+		c.Bus.TraceTimerEventCount++
+	}
 }
 
 func (c *CPU) execSpecial(pc, inst, rs, rt, rd, shamt uint32, rsv, rtv uint64) {
@@ -596,12 +619,12 @@ func (c *CPU) execSpecial(pc, inst, rs, rt, rd, shamt uint32, rsv, rtv uint64) {
 		c.LO = uint64(int32(result))
 		c.HI = uint64(int32(result >> 32))
 	case 0x1A: // DIV
-		if rtv != 0 {
+		if uint32(rtv) != 0 {
 			c.LO = uint64(int32(int32(rsv) / int32(rtv)))
 			c.HI = uint64(int32(int32(rsv) % int32(rtv)))
 		}
 	case 0x1B: // DIVU
-		if rtv != 0 {
+		if uint32(rtv) != 0 {
 			c.LO = uint64(int32(uint32(rsv) / uint32(rtv)))
 			c.HI = uint64(int32(uint32(rsv) % uint32(rtv)))
 		}
@@ -718,10 +741,8 @@ func (c *CPU) execSpecial(pc, inst, rs, rt, rd, shamt uint32, rsv, rtv uint64) {
 func (c *CPU) execSpecial2(inst, rs, rt, rd uint32, rsv, rtv uint64) {
 	funct := inst & 0x3F
 	switch funct {
-	case 0x00: // MADD
-		result := int64(int32(c.LO)) + int64(int32(rsv))*int64(int32(rtv))
-		c.LO = uint64(int32(result))
-		c.HI = uint64(int32(result >> 32))
+	case 0x00, 0x01:
+		c.multiplyAdd(rsv, rtv, funct == 0x01)
 		c.setReg32(rd, uint32(c.LO))
 	case 0x02: // MUL
 		result := int64(int32(rsv)) * int64(int32(rtv))
@@ -822,6 +843,9 @@ func (c *CPU) execCOP0(rs, rt, rd, inst uint32) {
 				c.Steps, c.excPC, rd, c.COP0[rd], uint32(c.Regs[rt]), c.COP0[Count], c.COP0[Compare], c.COP0[Cause], c.COP0[Status], uint32(c.Regs[4]), uint32(c.Regs[31]))
 		}
 		c.COP0[rd] = uint32(c.Regs[rt])
+		if rd == Cause {
+			c.Bus.Asic.NextEvent = 0
+		}
 		if rd == Status {
 			c.checkInterrupts()
 		}
@@ -899,29 +923,20 @@ func (c *CPU) waitForInterrupt() {
 		cycles = uint64(c.COP0[Compare]-c.COP0[Count]) * 2
 	}
 	if a := c.Bus.Asic; a != nil {
-		if a.TimerCompare != 0 {
-			target := uint64(a.TimerCompare) * 2
-			if a.Cycles < target {
-				delta := target - a.Cycles
-				if cycles == 0 || delta < cycles {
-					cycles = delta
-				}
+		if a.TimIntEnable&BUS_INT_TIM_SYSTIMER != 0 && a.Cycles < a.TimerNext {
+			delta := a.TimerNext - a.Cycles
+			if cycles == 0 || delta < cycles {
+				cycles = delta
 			}
 		}
-		if a.TimIntEnable&(1<<2) != 0 {
-			target := a.SysTimerNext
-			if target == 0 && a.Cycles >= sysTimerStartCycles {
-				target = a.Cycles + sysTimerPeriodCycles
-			}
-			if target != 0 && a.Cycles < target {
-				delta := target - a.Cycles
-				if cycles == 0 || delta < cycles {
-					cycles = delta
-				}
+		if a.AudioOut.endsAt != audioIdle && a.Cycles < a.AudioOut.endsAt {
+			delta := a.AudioOut.endsAt - a.Cycles
+			if cycles == 0 || delta < cycles {
+				cycles = delta
 			}
 		}
-		if a.VIDIntEnable != 0 && a.VideoNext != 0 && a.Cycles < a.VideoNext {
-			delta := a.VideoNext - a.Cycles
+		if due := a.videoDue(); a.VIDIntEnable != 0 && a.Cycles < due {
+			delta := due - a.Cycles
 			if cycles == 0 || delta < cycles {
 				cycles = delta
 			}

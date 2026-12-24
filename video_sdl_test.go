@@ -122,6 +122,19 @@ func TestStableVideoFrameRejectsTopBandOnlyScanout(t *testing.T) {
 	}
 }
 
+func TestStableVideoFramePresentsMostlyBlackAnimation(t *testing.T) {
+	splash := bytes.Repeat([]byte{80, 128, 80, 128}, 32*100)
+	frames := stableVideoFrame{presented: append([]byte(nil), splash...)}
+	start := time.Unix(0, 0)
+	for step := 0; step <= 12; step++ {
+		frame := append(bytes.Repeat([]byte{byte(40 + step), 90, byte(40 + step), 150}, 32*8), bytes.Repeat([]byte{16, 128, 16, 128}, 32*92)...)
+		got := frames.update(frame, start.Add(time.Duration(step)*50*time.Millisecond))
+		if step >= 3 && !bytes.Equal(got, frame) {
+			t.Fatalf("animation step %d with 8%% lit pixels was withheld", step)
+		}
+	}
+}
+
 func TestVideoFrameBytesUsesActiveVideoDMA(t *testing.T) {
 	bus := NewBus()
 	bus.RAM[0x1000] = 0x55
@@ -141,5 +154,57 @@ func TestVideoFrameBytesRejectsResetVIDNStart(t *testing.T) {
 	bus := NewBus()
 	if _, ok := videoFrameBytes(bus); ok {
 		t.Fatal("reset VID_NSTART must not expose low RAM as video")
+	}
+}
+
+func TestAltEnterTogglesFullscreenWithoutReachingGuest(t *testing.T) {
+	key := func(kind, scancode uint32, modifiers uint16, repeat byte) []byte {
+		event := make([]byte, 56)
+		binary.LittleEndian.PutUint32(event[:4], kind)
+		binary.LittleEndian.PutUint32(event[16:20], scancode)
+		binary.LittleEndian.PutUint16(event[24:26], modifiers)
+		event[13] = repeat
+		return event
+	}
+	toggle := hotkey{scancodes: []uint32{sdlScancodeReturn, sdlScancodeKeypadEnter}, modifiers: []uint16{sdlModifierAlt}}
+	for i, step := range []struct {
+		event                         []byte
+		toggled, consumed, fullscreen bool
+	}{
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0, 0), false, false, false},
+		{key(sdlKeyUpEvent, sdlScancodeReturn, 0, 0), false, false, false},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0x100, 0), true, true, true},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0x100, 1), false, true, true},
+		{key(sdlKeyUpEvent, sdlScancodeReturn, 0, 0), false, true, true},
+		{key(sdlKeyDownEvent, 4, 0x100, 0), false, false, true},
+		{key(sdlKeyDownEvent, sdlScancodeKeypadEnter, 0x200, 0), true, true, false},
+		{key(sdlKeyUpEvent, sdlScancodeKeypadEnter, 0x200, 0), false, true, false},
+		{key(sdlKeyDownEvent, sdlScancodeReturn, 0, 0), false, false, false},
+	} {
+		if toggled, consumed := toggle.event(step.event); toggled != step.toggled || consumed != step.consumed || toggle.on != step.fullscreen {
+			t.Fatalf("step %d toggled=%v consumed=%v fullscreen=%v", i, toggled, consumed, toggle.on)
+		}
+	}
+}
+
+func TestF2ChangesPictureShapeAndNotPower(t *testing.T) {
+	event := make([]byte, 56)
+	binary.LittleEndian.PutUint32(event[:4], sdlKeyDownEvent)
+	binary.LittleEndian.PutUint32(event[20:24], sdlKeyF2)
+	if !sdlKeyPressed(event, sdlKeyF2) {
+		t.Fatal("F2 press not recognized")
+	}
+	if _, ok := sdlRemoteCommand(event); ok {
+		t.Fatal("F2 emitted Power")
+	}
+	event[13] = 1
+	if sdlKeyPressed(event, sdlKeyF2) {
+		t.Fatal("key repeat changed the picture shape")
+	}
+	if width, height := pictureSize(true); width != 0 || height != 0 {
+		t.Fatalf("stretched picture is limited to %dx%d", width, height)
+	}
+	if width, height := pictureSize(false); width*3 != height*4 {
+		t.Fatalf("picture %dx%d is not 4:3", width, height)
 	}
 }

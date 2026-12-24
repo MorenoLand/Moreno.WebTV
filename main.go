@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 const bootROMPath = "roms/bootrom.brom"
@@ -22,10 +24,35 @@ const forceBypassModemReadyWait = false
 const forceBootEventGate = false
 const forceGateSetterCall = false
 
+const powerReportSteps = 1000000
+
+func fastStepPC(pc uint32) bool {
+	p := pc & 0x1FFFFFFF
+	return pc != 0x80221AB8 && pc != 0x8024C098 && (p < RAM_SIZE || p >= ROM_BASE && p < ROM_BASE+uint32(ROM_MAX))
+}
+
+func fastStepLimit(step, powerAtStep, maxSteps int) int {
+	limit := step + powerReportSteps
+	if powerAtStep > step {
+		limit = min(limit, powerAtStep)
+	} else if powerAtStep > 0 {
+		limit -= (step - powerAtStep) % powerReportSteps
+	}
+	if maxSteps > 0 {
+		limit = min(limit, maxSteps)
+	}
+	return limit
+}
+
 func main() {
 	bus := NewBus()
 	if err := bus.Asic.LoadNVRAM("roms/ptnvram.iic"); err != nil {
 		fmt.Fprintf(os.Stderr, "NVRAM: %v\n", err)
+	}
+	if path := os.Getenv("WEBTV_AUDIO_WAV"); path != "" {
+		if err := bus.Audio.openWAV(path); err != nil {
+			fmt.Fprintf(os.Stderr, "audio capture: %v\n", err)
+		}
 	}
 	cpu := NewCPU(bus)
 	bus.CPU = cpu
@@ -50,17 +77,9 @@ func main() {
 			}
 		}
 	}
-	var modemLink *modemTCPLink
-	if address := os.Getenv("WEBTV_MODEM_TCP"); address != "" {
-		var err error
-		modemLink, err = dialModemTCP(address)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Modem TCP: %v\n", err)
-			os.Exit(1)
-		}
-		bus.ModemLink = modemLink
-		defer modemLink.close()
-		fmt.Printf("Modem TCP peer=%s\n", address)
+	defer bus.modemHangup()
+	if bus.ModemPeer != "" {
+		fmt.Printf("Modem TCP peer=%s\n", bus.ModemPeer)
 	}
 
 	cpu.Reset()
@@ -69,7 +88,7 @@ func main() {
 	fmt.Printf("WebTV Emulator — PC=0x%08X\n", cpu.PC)
 	fmt.Printf("Running...\n")
 
-	done := make(chan struct{})
+	done, stopped := make(chan struct{}), atomic.Bool{}
 	go func() {
 		defer close(done)
 		func() {
@@ -187,6 +206,9 @@ func main() {
 			firstGIFDumped := false
 			gateQueueWord := binary.BigEndian.Uint32(bus.RAM[0x80A8C:])
 			synthClock := os.Getenv("WEBTV_SYNTH_CLOCK") == "1"
+			diagnostics := os.Getenv("WEBTV_TRACE_BOOT") == "1" || compatShims || synthClock || traceModemWindow || traceGateProducer || bus.TraceVideoASIC || bus.TraceDeviceObject
+			bus.PollEveryCycle = diagnostics
+			pace, directSteps := clockPace{}, 0
 			maxSteps := 650_000_000
 			if os.Getenv("WEBTV_VIDEO") != "0" {
 				maxSteps = 0
@@ -197,13 +219,38 @@ func main() {
 					maxSteps = parsed
 				}
 			}
-			for step := 0; maxSteps == 0 || step < maxSteps; step++ {
+			tracePower := powerAtStep > 0 && os.Getenv("WEBTV_TRACE_POWER") == "1"
+			for step := 0; !stopped.Load() && (maxSteps == 0 || step < maxSteps); step++ {
 				if powerAtStep > 0 && step == powerAtStep {
 					bus.Asic.QueueIRTransitions(remoteIRTransitions(0x2E))
 					fmt.Printf("Remote Power input step=%d\n", step)
 				}
-				if powerAtStep > 0 && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
+				if tracePower && step >= powerAtStep && (step-powerAtStep)%1000000 == 0 {
 					fmt.Printf("IR Power state step=%d PC=0x%08X sample=%d control=0x%X FIFO=%d pending=%d reads=%d devStat=0x%X devEn=0x%X busEn=0x%X flags=%02X pulseIn=%d pulseOut=%d keyIn=%d keyOut=%d power=%02X busy=%02X\n", step, cpu.PC, bus.Asic.IRSample, bus.Asic.IRStatCntl, bus.Asic.IRCount, len(bus.Asic.IRPending), bus.Asic.ReadHits[0x4028], bus.Asic.DevIntStat, bus.Asic.DevIntEnable, bus.Asic.BusIntEnable, bus.RAM[0x1308], binary.BigEndian.Uint32(bus.RAM[0x13B8:]), binary.BigEndian.Uint32(bus.RAM[0x13BC:]), binary.BigEndian.Uint32(bus.RAM[0x13A8:]), binary.BigEndian.Uint32(bus.RAM[0x13AC:]), bus.RAM[0x224E], bus.RAM[0x2240])
+				}
+				if bus.Profile.active.Load() {
+					bus.Profile.sample(cpuSample{time.Now(), step, directSteps, bus.Asic.Cycles, cpu.StepCycles, bus.Audio.waited, cpu.PC})
+				}
+				if !diagnostics && fastStepPC(cpu.PC) {
+					limit := fastStepLimit(step, powerAtStep, maxSteps)
+					if bus.Audio.ready.Load() {
+						limit, cpu.StepCycles = min(limit, step+paceSteps), pace.stepCycles(step, time.Now(), bus.Audio.waited)
+					}
+					err := cpu.Step()
+					for err == nil && step+1 < limit && fastStepPC(cpu.PC) {
+						if steps := cpu.runDirect(limit - step - 1); steps != 0 {
+							step += steps
+							directSteps += steps
+							continue
+						}
+						step++
+						err = cpu.Step()
+					}
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "CPU error at PC=0x%08X: %v\n", cpu.PC, err)
+						break
+					}
+					continue
 				}
 				if bus.TraceVideoASIC && cpu.PC >= 0x8022BCB0 && cpu.PC < 0x8022BD30 && framebufferCallerHits < 128 {
 					framebufferCallerHits++
@@ -1308,10 +1355,15 @@ func main() {
 		runtime.LockOSThread()
 		if err := showVideoFrame(bus, done); err != nil {
 			fmt.Fprintf(os.Stderr, "SDL video: %v\n", err)
+		} else {
+			stopped.Store(true)
 		}
 		runtime.UnlockOSThread()
 	}
 	<-done
+	if err := bus.Audio.closeWAV(); err != nil {
+		fmt.Fprintf(os.Stderr, "audio capture: %v\n", err)
+	}
 	fmt.Printf("Stopped at PC=0x%08X Status=0x%08X\n", cpu.PC, cpu.COP0[Status])
 	fmt.Printf("Final r9/t1=0x%016X (%d)\n", cpu.Regs[9], cpu.Regs[9])
 	fmt.Printf("VID_NSTART=0x%08X\n", bus.Asic.VIDNStart)
@@ -1320,7 +1372,7 @@ func main() {
 	}
 	fmt.Printf("Modem stage=%d reads=%d writes=%d rx=%d wire=%d ier=0x%02X lcr=0x%02X mcr=0x%02X msr=0x%02X nextRX=0x%016X rioStat=0x%08X rioEn=0x%08X\n", bus.ModemStage, bus.ModemReadCnt, bus.ModemWriteCnt, len(bus.ModemRX), len(bus.ModemWireRX), bus.ModemIER, bus.ModemLCR, bus.ModemMCR, bus.ModemMSR, bus.ModemNextRXAt, bus.Asic.RIOIntStat, bus.Asic.RIOIntEnable)
 	fmt.Printf("Modem post-carrier writes=%d txBytes=%d pppFrames=%d lastPPP=0x%04X infoBytes=%d\n", bus.ModemPostCarrierWrites, bus.ModemPostCarrierTXBytes, bus.ModemPPPFrames, bus.ModemLastPPPProtocol, len(bus.ModemLastPPPInfo))
-	fmt.Printf("ASIC final IRQ BusStat=0x%08X BusEn=0x%08X TimStat=0x%08X TimEn=0x%08X TimerCompare=0x%08X SysTimerNext=0x%016X Cycles=0x%016X\n", bus.Asic.BusIntStat, bus.Asic.BusIntEnable, bus.Asic.TimIntStat, bus.Asic.TimIntEnable, bus.Asic.TimerCompare, bus.Asic.SysTimerNext, bus.Asic.Cycles)
+	fmt.Printf("ASIC final IRQ BusStat=0x%08X BusEn=0x%08X TimStat=0x%08X TimEn=0x%08X TimerCompare=0x%08X TimerNext=0x%016X Cycles=0x%016X\n", bus.Asic.BusIntStat, bus.Asic.BusIntEnable, bus.Asic.TimIntStat, bus.Asic.TimIntEnable, bus.Asic.TimerCompare, bus.Asic.TimerNext, bus.Asic.Cycles)
 	fmt.Printf("Written ASIC registers:\n")
 	offs := make([]uint32, 0, len(bus.Asic.WriteLog))
 	for o := range bus.Asic.WriteLog {
@@ -1671,6 +1723,7 @@ func loadBootROM(bus *Bus) error {
 	}
 	copy(bus.ROM[0xC00000:], data)
 	bus.ROMSz = uint32(len(data))
+	bus.aliasBootROM()
 	fmt.Printf("Boot ROM: %d bytes\n", len(data))
 	return nil
 }

@@ -5,6 +5,9 @@ const videoHeight = 420
 
 func videoFrameBytes(bus *Bus) ([]byte, bool) {
 	length := videoWidth * videoHeight * 2
+	if list := bus.Asic.GFX.Direct.Load(); list != nil {
+		return composeDirect(bus.RAM[:], list), true
+	}
 	if bus.Asic.RefreshVideoDMA() && len(bus.Asic.VideoFrame) >= length {
 		return bus.Asic.VideoFrame[:length], true
 	}

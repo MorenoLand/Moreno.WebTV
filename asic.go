@@ -7,6 +7,7 @@ import (
 )
 
 type SoloASIC struct {
+	TraceTimer         bool
 	ReadHits           map[uint32]uint64
 	Regs               map[uint32]uint32
 	WriteLog           map[uint32]uint32
@@ -100,10 +101,17 @@ type SoloASIC struct {
 	J2FenLAddr uint32
 	J2FenHAddr uint32
 
-	Cycles         uint64
-	RIOPollReadyAt uint64
-	SysTimerNext   uint64
-	VideoNext      uint64
+	Cycles       uint64
+	VideoField   uint64
+	HLineNext    uint64
+	POTIntEnable uint32
+	POTIntStat   uint32
+	TimerNext    uint64
+	AudioOut     audioDMA
+	OnVideoField func()
+	NextEvent    uint64
+	VideoNext    uint64
+	GFX          gfxUnit
 
 	I2C I2CBus
 }
@@ -122,6 +130,11 @@ type I2CBus struct {
 }
 
 const (
+	smartCardPins   = 0xAAB8
+	smartCardAbsent = 1 << 4
+)
+
+const (
 	i2cIdle = iota
 	i2cAddr
 	i2cWordAddr
@@ -129,10 +142,19 @@ const (
 	i2cWriteData
 )
 
-const rioPollPeriodCycles = 200000
 const sysTimerPeriodCycles = 2783333
-const sysTimerStartCycles = 0xFFFFFFFFFFFFFFFF
-const videoFramePeriodCycles = 2783333
+const timerWrapCycles = 2 << 32
+const videoFramePeriodCycles = audioClockCycles * 1001 / 60000
+const videoFrameLines = 525
+
+const (
+	potIntHLine     = 1 << 3
+	potIntOddField  = 1 << 4
+	potIntEvenField = 1 << 5
+	potHintLine     = 0x9098
+	vidIntPOT       = 1 << 3
+	vidIntGFX       = 1 << 4
+)
 const irInterruptMask = 1 << 2
 
 const (
@@ -140,6 +162,12 @@ const (
 	videoDMANextValid        = 1 << 1
 	videoDMANextValidForever = 1 << 0
 )
+
+func (a *SoloASIC) traceTimer(format string, values ...any) {
+	if a.TraceTimer {
+		fmt.Printf(format, values...)
+	}
+}
 
 func NewSoloASIC() *SoloASIC {
 	a := &SoloASIC{
@@ -160,6 +188,8 @@ func NewSoloASIC() *SoloASIC {
 		UnmodeledWriteHits: make(map[uint32]uint64),
 	}
 	a.I2C.SDA = 1
+	a.AudioOut.endsAt = audioIdle
+	a.VideoNext, a.TimerNext, a.GFX.DoneAt = videoFramePeriodCycles, timerWrapCycles, gfxIdle
 	return a
 }
 
@@ -177,6 +207,8 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 	switch off {
 	case 0x0000:
 		return a.ChipID
+	case smartCardPins:
+		return a.Regs[off] | smartCardAbsent
 	case 0x0004:
 		return a.CHPCntl
 	case 0x0008, 0x0108:
@@ -213,8 +245,26 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 		return a.GPIOIntEnable
 	case 0x0064:
 		return 0
-	case 0x0068, 0x006C, 0x0168:
+	case 0x0068:
+		return a.AUDIntStat & a.AUDIntEnable
+	case 0x006C, 0x0168:
 		return a.AUDIntStat
+	case 0x2000:
+		return a.AudioOut.current.start
+	case 0x2004:
+		return a.AudioOut.current.size
+	case 0x2008:
+		return a.AudioOut.current.config
+	case 0x200C:
+		return a.AudioOut.count(a.Cycles)
+	case 0x2010:
+		return a.AudioOut.next.start
+	case 0x2014:
+		return a.AudioOut.next.size
+	case 0x2018:
+		return a.AudioOut.next.config
+	case 0x201C:
+		return a.AudioOut.control
 	case 0x0070, 0x0170:
 		return a.AUDIntEnable
 	case 0x0074:
@@ -233,14 +283,10 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 		return a.RIOIntEnable
 	case 0x009C, 0x00A0, 0x019C:
 		return a.TimIntStat
+	case 0x909C:
+		return a.POTIntEnable
 	case 0x90A0:
-		if a.Cycles > 45_000_000 {
-			return 0x3A
-		}
-		if a.Cycles >= a.RIOPollReadyAt {
-			return 1
-		}
-		return 0
+		return a.POTIntStat
 	case 0x00A4, 0x01A4:
 		return a.TimIntEnable
 	case 0x00A8:
@@ -343,6 +389,12 @@ func (a *SoloASIC) Read(off uint32) uint32 {
 		return a.VIDNSize
 	case 0x3014:
 		return a.VIDDMACntl
+	case 0x6060, 0x6064:
+		return a.GFX.IntEnable
+	case 0x6068, 0x606C:
+		return a.GFX.IntStat
+	case gfxControl, gfxCelsBaseMaster, gfxYMapBaseMaster, gfxInitColor, gfxYCounterInit, gfxHCounterInit, gfxActiveLines, gfxWBDStart, gfxWBDLSize, gfxWBStride, gfxWBDConfig:
+		return a.Regs[off]
 	default:
 		a.UnmodeledReadHits[off]++
 		if v, ok := a.Regs[off]; ok {
@@ -392,11 +444,12 @@ func (a *SoloASIC) Write(off, data uint32) {
 	case 0x0048:
 	case 0x004C:
 		a.TimerCompare = data
-		fmt.Printf("ASIC timer compare write cycles=0x%016X count=0x%08X compare=0x%08X busEn=0x%08X timEn=0x%08X timStat=0x%08X\n",
+		a.traceTimer("ASIC timer compare write cycles=0x%016X count=0x%08X compare=0x%08X busEn=0x%08X timEn=0x%08X timStat=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), a.TimerCompare, a.BusIntEnable, a.TimIntEnable, a.TimIntStat)
-		if data != 0 {
-			a.BusIntEnable |= 1 << 3 // BUS_INT_TIMER
-		}
+		count := a.Cycles >> 1
+		a.TimerNext = (count + uint64(data-uint32(count)-1) + 1) * 2
+		a.TimIntStat &^= BUS_INT_TIM_SYSTIMER
+		a.updateTimerInterrupt()
 	case 0x005C:
 		a.GPIOIntEnable |= data
 	case 0x015C:
@@ -409,13 +462,25 @@ func (a *SoloASIC) Write(off, data uint32) {
 	case 0x0064:
 	case 0x0070:
 		a.AUDIntEnable |= data
+		a.updateAudioInterrupt()
 	case 0x0170:
 		a.AUDIntStat &^= data
 		a.AUDIntEnable &^= data
+		a.updateAudioInterrupt()
 	case 0x006C:
 		a.AUDIntStat |= data
+		a.updateAudioInterrupt()
 	case 0x0168:
 		a.AUDIntStat &^= data
+		a.updateAudioInterrupt()
+	case 0x2010:
+		a.AudioOut.next.start = data
+	case 0x2014:
+		a.AudioOut.next.size = data & 0xFFFF
+	case 0x2018:
+		a.AudioOut.next.config = data & (audioMono | audioEightBit)
+	case 0x201C:
+		a.AudioOut.writeControl(a.Cycles, data)
 	case 0x007C:
 		a.DevIntEnable |= data
 		a.updateIRInterrupt()
@@ -430,16 +495,10 @@ func (a *SoloASIC) Write(off, data uint32) {
 		a.updateIRInterrupt()
 	case 0x0088:
 		a.VIDIntEnable |= data
-		if a.VIDIntEnable != 0 && a.VideoNext == 0 {
-			a.VideoNext = a.Cycles + videoFramePeriodCycles
-		}
 		a.updateVideoInterrupt()
 	case 0x0188:
 		a.VIDIntStat &^= data
 		a.VIDIntEnable &^= data
-		if a.VIDIntEnable == 0 {
-			a.VideoNext = 0
-		}
 		a.updateVideoInterrupt()
 	case 0x0084:
 		a.VIDIntStat |= data
@@ -468,40 +527,36 @@ func (a *SoloASIC) Write(off, data uint32) {
 		if a.TimIntEnable != 0 {
 			a.BusIntEnable |= BUS_INT_TIMER
 		}
-		if data&(1<<2) != 0 && a.SysTimerNext == 0 {
-			a.SysTimerNext = a.Cycles + sysTimerPeriodCycles
-		}
-		fmt.Printf("ASIC timer enable write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.updateTimerInterrupt()
+		a.traceTimer("ASIC timer enable write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x01A4:
 		a.TimIntStat &^= data
 		a.TimIntEnable &^= data
-		if data&((1<<2)|(1<<3)) != 0 {
-			a.SysTimerNext = 0
-			a.BusIntStat &^= 1 << 3
-		}
-		fmt.Printf("ASIC timer disable/ack write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.updateTimerInterrupt()
+		a.traceTimer("ASIC timer disable/ack write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x00A0:
 		a.TimIntStat |= data
-		fmt.Printf("ASIC timer stat set write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.updateTimerInterrupt()
+		a.traceTimer("ASIC timer stat set write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x019C:
 		a.TimIntStat &^= data
-		if data&((1<<2)|(1<<3)) != 0 {
-			a.BusIntStat &^= 1 << 3
-		}
-		if data&((1<<2)|(1<<3)) != 0 && a.TimIntEnable&(1<<2) != 0 {
-			a.SysTimerNext = a.Cycles + sysTimerPeriodCycles
-		}
-		fmt.Printf("ASIC timer stat clear write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
+		a.updateTimerInterrupt()
+		a.traceTimer("ASIC timer stat clear write cycles=0x%016X count=0x%08X data=0x%08X timEn=0x%08X timStat=0x%08X busEn=0x%08X\n",
 			a.Cycles, uint32(a.Cycles>>1), data, a.TimIntEnable, a.TimIntStat, a.BusIntEnable)
 	case 0x00A8:
 		a.ResetCause |= data
 	case 0x00AC:
 		a.ResetCause &^= data & 0xFF
+	case 0x909C:
+		a.POTIntEnable |= data
+		a.raisePOTInterrupt(0)
+	case 0x90A4:
+		a.POTIntEnable &^= data
 	case 0x90A8:
-		a.RIOPollReadyAt = a.Cycles + rioPollPeriodCycles
+		a.POTIntStat &^= data
 	case 0x00B0:
 		a.J1FenLAddr = data
 	case 0x00B4:
@@ -624,6 +679,21 @@ func (a *SoloASIC) Write(off, data uint32) {
 			}
 		}
 		a.RefreshVideoDMA()
+	case 0x6060:
+		a.GFX.IntEnable |= data
+		a.updateGFXInterrupt()
+	case 0x6064:
+		a.GFX.IntEnable &^= data
+	case 0x6068:
+		a.GFX.IntStat |= data
+		a.updateGFXInterrupt()
+	case 0x606C:
+		a.GFX.IntStat &^= data
+	case gfxControl, gfxWBDConfig:
+		a.Regs[off] = data
+		a.startWriteBack()
+	case gfxCelsBaseMaster, gfxYMapBaseMaster, gfxInitColor, gfxYCounterInit, gfxHCounterInit, gfxActiveLines, gfxWBDStart, gfxWBDLSize, gfxWBStride:
+		a.Regs[off] = data
 	default:
 		a.UnmodeledWriteHits[off]++
 		a.Regs[off] = data
@@ -765,6 +835,7 @@ func (a *SoloASIC) RefreshVideoDMA() bool {
 }
 
 func (a *SoloASIC) QueueIRTransitions(transitions []uint16) {
+	a.NextEvent = 0
 	if len(transitions) == 0 {
 		return
 	}
@@ -812,41 +883,28 @@ func (a *SoloASIC) Tick(cycles uint64) {
 		}
 	}
 	a.updateIRInterrupt()
-	if a.VIDIntEnable != 0 {
-		if a.VideoNext == 0 {
-			a.VideoNext = a.Cycles + videoFramePeriodCycles
-		}
-		if a.Cycles >= a.VideoNext {
-			a.VIDIntStat |= a.VIDIntEnable
-			a.VideoNext = a.Cycles + videoFramePeriodCycles
-			a.updateVideoInterrupt()
-		}
+	if a.Cycles >= a.AudioOut.endsAt {
+		a.AudioOut.finish()
+		a.AUDIntStat |= audioOutputDone
+		a.updateAudioInterrupt()
 	}
-	if a.TimIntEnable&BUS_INT_TIM_SYSTIMER != 0 && a.Cycles >= sysTimerStartCycles {
-		if a.SysTimerNext == 0 {
-			a.SysTimerNext = a.Cycles + sysTimerPeriodCycles
-		}
-		if a.Cycles >= a.SysTimerNext {
-			a.TimIntStat |= BUS_INT_TIM_SYSTIMER
-			if a.BusIntEnable&BUS_INT_TIMER != 0 {
-				a.BusIntStat |= BUS_INT_TIMER
-			}
-		}
+	for a.Cycles >= a.videoDue() {
+		a.advanceVideo()
 	}
-	if a.TimerCompare != 0 && a.Cycles>>1 >= uint64(a.TimerCompare) {
+	for a.Cycles >= a.TimerNext {
+		a.TimerNext += timerWrapCycles
 		a.TimIntStat |= BUS_INT_TIM_SYSTIMER
-		if a.BusIntEnable&(1<<3) != 0 {
-			a.BusIntStat |= BUS_INT_TIMER
-		}
+		a.updateTimerInterrupt()
 	}
 }
 
 const (
 	BUS_INT_TIMER        = 1 << 3 // Timer interrupt (TCOUNT == TCOMPARE)
-	BUS_INT_TIM_SYSTIMER = 1 << 2 // Timer system timer
+	BUS_INT_TIM_SYSTIMER = 1 << 3 // Timer system timer
 	BUS_INT_TIM_BUSTOUT  = 1 << 2 // Bus timeout / watchdog
 	BUS_INT_RIO          = 1 << 5
 	BUS_INT_DEVICE       = 1 << 4
+	BUS_INT_AUDIO        = 1 << 6
 	BUS_INT_VIDEO        = 1 << 7
 )
 
@@ -858,6 +916,9 @@ func (a *SoloASIC) PendingIP2() bool {
 	if a.RIOIntStat&a.RIOIntEnable != 0 {
 		return true
 	}
+	if a.AUDIntStat&a.AUDIntEnable != 0 {
+		return true
+	}
 	if a.DevIntStat&a.DevIntEnable != 0 {
 		return true
 	}
@@ -865,6 +926,49 @@ func (a *SoloASIC) PendingIP2() bool {
 		return true
 	}
 	return false
+}
+
+func (a *SoloASIC) videoDue() uint64 {
+	if a.HLineNext != 0 {
+		return min(a.HLineNext, a.VideoNext, a.GFX.DoneAt)
+	}
+	return min(a.VideoNext, a.GFX.DoneAt)
+}
+
+func (a *SoloASIC) advanceVideo() {
+	if a.GFX.DoneAt == a.videoDue() {
+		a.finishWriteBack()
+		return
+	}
+	if a.HLineNext != 0 && a.HLineNext <= a.VideoNext {
+		a.HLineNext = 0
+		a.raisePOTInterrupt(potIntHLine)
+		return
+	}
+	start := a.VideoNext
+	a.VideoField++
+	if a.OnVideoField != nil {
+		a.OnVideoField()
+	}
+	a.VideoNext += videoFramePeriodCycles
+	field, line := uint32(potIntEvenField), uint64(a.Regs[potHintLine])
+	if a.VideoField&1 != 0 {
+		field = potIntOddField
+	}
+	if line != 0 && line < videoFrameLines && line&1 == a.VideoField&1 {
+		a.HLineNext = start + (line/2+1)*2*videoFramePeriodCycles/videoFrameLines
+	}
+	a.latchDisplayList()
+	a.VIDIntStat |= a.VIDIntEnable &^ (vidIntPOT | vidIntGFX)
+	a.raisePOTInterrupt(field)
+}
+
+func (a *SoloASIC) raisePOTInterrupt(source uint32) {
+	a.POTIntStat |= source
+	if a.POTIntStat&a.POTIntEnable != 0 {
+		a.VIDIntStat |= vidIntPOT
+	}
+	a.updateVideoInterrupt()
 }
 
 func (a *SoloASIC) updateVideoInterrupt() {
@@ -882,11 +986,11 @@ func (a *SoloASIC) assertBusIRQ() {
 	a.updateDeviceInterrupt()
 }
 
-func (a *SoloASIC) UpdateTimerInterrupt(cpuCount, cpuCompare uint32) {
-	// SOLO timer: when BUS_TCOUNT matches TCOMPARE, fire TimIntStat bit
-	tcount := uint32(a.Cycles >> 1)
-	if a.TimerCompare != 0 && tcount >= a.TimerCompare {
-		a.TimIntStat |= BUS_INT_TIM_SYSTIMER
+func (a *SoloASIC) updateTimerInterrupt() {
+	if a.TimIntStat&a.TimIntEnable != 0 {
+		a.BusIntStat |= BUS_INT_TIMER
+	} else {
+		a.BusIntStat &^= BUS_INT_TIMER
 	}
 }
 

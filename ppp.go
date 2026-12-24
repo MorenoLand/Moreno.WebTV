@@ -34,6 +34,10 @@ func pppFCS(data []byte) uint16 {
 }
 
 func pppFrame(protocol uint16, information []byte) []byte {
+	return pppEncode(protocol, information, false)
+}
+
+func pppEncode(protocol uint16, information []byte, escapeControl bool) []byte {
 	data := make([]byte, 0, len(information)+6)
 	data = append(data, 0xFF, 0x03, byte(protocol>>8), byte(protocol))
 	data = append(data, information...)
@@ -41,7 +45,7 @@ func pppFrame(protocol uint16, information []byte) []byte {
 	data = append(data, byte(fcs), byte(fcs>>8))
 	frame := []byte{pppFlag}
 	for _, value := range data {
-		if value == pppFlag || value == pppEscape {
+		if value == pppFlag || value == pppEscape || escapeControl && value < 0x20 {
 			frame = append(frame, pppEscape, value^pppEscapeX)
 		} else {
 			frame = append(frame, value)
