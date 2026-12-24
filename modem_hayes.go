@@ -383,7 +383,7 @@ func (b *Bus) answerPPP() modemLine {
 func (b *Bus) dialService(destination netip.AddrPort, redial func()) (net.Conn, error) {
 	if b.ModemService == "" {
 		guest, service := net.Pipe()
-		go runService(service, redial)
+		go b.ServiceLogin.run(service, redial)
 		return guest, nil
 	}
 	return net.DialTimeout("tcp", serviceAddress(destination, b.ModemService), guestDialTimeout)

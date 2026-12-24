@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/cipher"
+	"crypto/rc4"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +20,7 @@ const (
 	serviceHangupWait = 2 * modemSecondCycles
 	serviceIdleLimit  = 600
 	serviceHome       = "wtv-home:/home"
+	serviceLoginURL   = "wtv-head-waiter:/login"
 	serviceTVHome     = "wtv-home:/tv"
 	serviceSetup      = "/setup"
 	serviceLoginPage  = `<html><head><title>Connecting</title><display switchtowebmode skipback nooptions><meta http-equiv="refresh" content="0; url=wtv-head-waiter:` + serviceSetup + `"></head><body bgcolor="#191919" text="#cbcbcb"><p>Connecting</p></body></html>`
@@ -25,9 +28,10 @@ const (
 )
 
 type serviceRequest struct {
-	method string
-	url    string
-	web    bool
+	method  string
+	url     string
+	web     bool
+	headers map[string]string
 }
 
 func readServiceRequest(reader *bufio.Reader) (serviceRequest, error) {
@@ -39,7 +43,7 @@ func readServiceRequest(reader *bufio.Reader) (serviceRequest, error) {
 	if !found {
 		return serviceRequest{}, errors.New("malformed request")
 	}
-	request, length := serviceRequest{method: method}, int64(0)
+	request, length := serviceRequest{method: method, headers: map[string]string{}}, int64(0)
 	if target, version, versioned := strings.Cut(url, " "); versioned {
 		url, request.web = target, strings.HasPrefix(version, "HTTP/")
 	}
@@ -53,7 +57,9 @@ func readServiceRequest(reader *bufio.Reader) (serviceRequest, error) {
 		if line == "" {
 			break
 		}
-		if name, value, _ := strings.Cut(line, ":"); strings.EqualFold(name, "Content-Length") {
+		name, value, _ := strings.Cut(line, ":")
+		request.headers[strings.ToLower(name)] = strings.TrimSpace(value)
+		if strings.EqualFold(name, "Content-Length") {
 			if length, err = strconv.ParseInt(strings.TrimSpace(value), 10, 32); err != nil || length < 0 || length > serviceMaxBody {
 				return serviceRequest{}, errors.New("invalid content length")
 			}
@@ -73,7 +79,7 @@ func serviceReply(status string, headers []string, contentType, body string) str
 	return reply.String()
 }
 
-func answerService(request serviceRequest) (reply string, redial bool) {
+func (l *serviceLogin) answer(request serviceRequest) (reply string, redial bool) {
 	host := netip.AddrFrom4(pppPeerAddress)
 	path, _, _ := strings.Cut(request.url, "?")
 	if request.web && path == "/relogin" {
@@ -83,17 +89,23 @@ func answerService(request serviceRequest) (reply string, redial bool) {
 		return serviceReply("HTTP/1.0 404 Not Found", nil, "text/html", ""), false
 	}
 	if request.web {
-		setup := fmt.Sprintf("client:ConfirmConnectSetup?machine=%s&port=%d&ServiceType=custom&useDirectConnection=true&Connect=Connect", host, servicePort)
+		setup := fmt.Sprintf("client:ConfirmConnectSetup?machine=%s&port=%d&ServiceType=custom&useDirectConnection=true&useEncryption=true&Connect=Connect", host, servicePort)
 		return serviceReply("HTTP/1.0 302 Found", []string{"Location: " + setup}, "text/html", ""), true
 	}
 	switch path {
 	case "wtv-1800:/preregister":
 		headers := []string{"wtv-service: reset"}
-		for _, name := range []string{"wtv-1800", "wtv-head-waiter", "wtv-home", "wtv-setup", "wtv-cookie", "wtv-*"} {
-			headers = append(headers, fmt.Sprintf("wtv-service: name=%s host=%s port=%d flags=0x%08x connections=1", name, host, servicePort, serviceFlags))
+		for i, name := range []string{"wtv-1800", "wtv-head-waiter", "wtv-home", "wtv-setup", "wtv-cookie", "wtv-*"} {
+			headers = append(headers, fmt.Sprintf("wtv-service: name=%s host=%s port=%d flags=0x%08x connections=1", name, host, servicePort+i, serviceFlags))
 		}
 		headers = append(headers, fmt.Sprintf("wtv-input-timeout: %d", serviceIdleLimit), fmt.Sprintf("wtv-tvconnection-timeout: %d", serviceIdleLimit))
-		return serviceReply("200 OK", append(headers, "wtv-home-url: "+serviceHome, "wtv-visit: "+serviceHome), "text/html", ""), false
+		key, challenge := l.challenge()
+		return serviceReply("200 OK", append(headers, "wtv-initial-key: "+key, "wtv-challenge: "+challenge, "wtv-home-url: "+serviceHome, "wtv-visit: "+serviceLoginURL), "text/html", ""), false
+	case serviceLoginURL:
+		if !l.accepts(request.headers["wtv-challenge-response"]) {
+			return serviceReply("400 Sign-on was not accepted", nil, "text/html", ""), false
+		}
+		return serviceReply("200 OK", []string{"wtv-ticket: " + serviceTicket(), "wtv-visit: " + serviceHome}, "text/html", ""), false
 	case "wtv-setup:/get", "wtv-cookie:/list":
 		return serviceReply("200 OK", nil, "text/plain", ""), false
 	case serviceTVHome:
@@ -104,9 +116,10 @@ func answerService(request serviceRequest) (reply string, redial bool) {
 	return serviceReply("404 Not found", nil, "text/html", ""), false
 }
 
-func runService(connection net.Conn, redial func()) {
+func (l *serviceLogin) run(connection net.Conn, redial func()) {
 	defer connection.Close()
 	reader := bufio.NewReader(connection)
+	var replies *rc4.Cipher
 	for {
 		request, err := readServiceRequest(reader)
 		if err != nil {
@@ -115,9 +128,27 @@ func runService(connection net.Conn, redial func()) {
 			}
 			return
 		}
-		reply, hangup := answerService(request)
+		if request.method == "SECURE" && request.headers["wtv-encryption"] != "true" {
+			continue
+		}
+		if request.method == "SECURE" && replies == nil {
+			incarnation, err := strconv.ParseUint(request.headers["wtv-incarnation"], 10, 32)
+			requests, stream, ok := l.streams(uint32(incarnation))
+			if err != nil || !ok {
+				fmt.Println("service: secure connection without a session")
+				return
+			}
+			reader, replies = bufio.NewReader(&cipher.StreamReader{S: requests, R: reader}), stream
+			continue
+		}
+		reply, hangup := l.answer(request)
 		status, _, _ := strings.Cut(reply, "\r\n")
-		fmt.Printf("service %s %s: %s\n", request.method, request.url, status)
+		fmt.Printf("service %s %s: %s secure=%t\n", request.method, request.url, status, replies != nil)
+		if head, body, _ := strings.Cut(reply, "\r\n\r\n"); replies != nil && body != "" {
+			sealed := []byte(body)
+			replies.XORKeyStream(sealed, sealed)
+			reply = head + "\r\nwtv-encrypted: true\r\n\r\n" + string(sealed)
+		}
 		if _, err := io.WriteString(connection, reply); err != nil {
 			return
 		}
